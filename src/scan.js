@@ -128,13 +128,25 @@ async function scanOrg(client, account, org, onProgress) {
     part('projects with threads', async () => {
       const headers = codeHeaders(org.uuid);
       const byId = new Map();
-      let cursor = null;
-      for (let page = 0; page < 100; page++) {
-        const body = await client.json(`/v1/code/channels?limit=100${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
+      // The list's query parameters are not documented. Try a plain request if paging is refused, and
+      // treat a refusal of both as "not available": the threads are still found from the sessions.
+      let base = null;
+      let body = null;
+      for (const url of ['/v1/code/channels?limit=100', '/v1/code/channels']) {
+        try { body = await client.json(url, { headers }); base = url; break; } catch (e) {
+          if (isAbort(e)) throw e;
+          if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
+        }
+      }
+      for (let page = 0; body && page < 100; page++) {
         const list = Array.isArray(body) ? body : body?.data || body?.channels || body?.projects || [];
         for (const c of list) { const id = c?.id || c?.channel_id; if (id && !byId.has(id)) byId.set(id, c); }
-        cursor = body?.next_cursor || (body?.has_more && list.length ? list.at(-1)?.id : null);
+        const cursor = body?.next_cursor || (body?.has_more && list.length ? list.at(-1)?.id : null);
         if (!cursor || !list.length) break;
+        try { body = await client.json(`${base}${base.includes('?') ? '&' : '?'}cursor=${encodeURIComponent(cursor)}`, { headers }); } catch (e) {
+          if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
+          break;
+        }
       }
       org.channels = [...byId.values()].map((c) => ({
         id: c.id || c.channel_id, name: c.name || c.title || 'Untitled project', created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c,

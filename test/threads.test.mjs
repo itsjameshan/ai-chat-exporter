@@ -96,6 +96,20 @@ assert.equal(manifest.counts.sessions, 3);
 assert.equal(manifest.counts.projectsWithThreads, 1);
 assert.ok(seen.every((u) => !/^https?:/.test(u)), 'requests stay relative to the site');
 
+// A project list that refuses the paging parameter is asked again plainly; refusing both is not a warning.
+for (const refuse of ['limit', 'all']) {
+  const c = new Client({ fetchImpl: async (input, init) => {
+    const u = String(input);
+    if (u.startsWith('/v1/code/channels') && !u.includes(CHAN) && (refuse === 'all' || u.includes('limit='))) return new Response('bad', { status: 400 });
+    return fakeFetch(input, init);
+  } });
+  const r = (await scanAccount(c)).orgs[0];
+  assert.deepEqual(r.warnings, [], `no warning when the project list refuses ${refuse}`);
+  assert.equal(r.channels.length, refuse === 'all' ? 0 : 1);
+  assert.equal(r.threadGroups.length, 1, 'threads are still grouped from the sessions');
+  assert.equal(r.threadGroups[0].threads.length, 1);
+}
+
 // A filtered list that keeps failing does not lose the sessions already found.
 const flaky = new Client({ fetchImpl: async (input, init) => (String(input).includes('include_trigger_sessions') ? new Response('down', { status: 503, headers: { 'retry-after': '0' } }) : fakeFetch(input, init)) });
 flaky.fetch = ((orig) => (url, init) => orig.call(flaky, url, init, { tries: 1 }))(flaky.fetch);
