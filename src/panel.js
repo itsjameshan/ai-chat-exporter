@@ -414,7 +414,7 @@ export function createPanel({ version = 'dev' } = {}) {
     if (org.shares.length) {
       kids.push(checkRow({ label: 'Shared links', hint: 'Links you shared, with a snapshot of each chat', meta: fmtNum(org.shares.length), get: () => s.shares, set: (v) => { s.shares = v; } }));
     }
-    kids.push(checkRow({ label: 'Settings and account', hint: 'Profile, styles, connectors, preferences, scheduled tasks and cloud environments', get: () => s.settings, set: (v) => { s.settings = v; } }));
+    kids.push(checkRow({ label: 'Settings and account', hint: 'Profile, styles, connectors, plugins, scheduled tasks, environments, and your Artifacts and Docs library', get: () => s.settings, set: (v) => { s.settings = v; } }));
 
     const obody = h('div', { class: 'obody', hidden: !startOpen }, kids);
     const ometa = h('span', { class: 'ometa' });
@@ -563,7 +563,7 @@ export function createPanel({ version = 'dev' } = {}) {
   const COUNT_LABELS = [
     ['chats', 'Chats'], ['messages', 'Messages'], ['chatFiles', 'Files'], ['attachments', 'Pasted documents'], ['artifacts', 'Artifacts'],
     ['artifactVersions', 'Artifact versions'], ['projects', 'Projects'], ['projectDocs', 'Project documents'], ['projectFiles', 'Project files'],
-    ['sessions', 'Claude Code sessions'], ['threads', 'Project threads'], ['memoryFiles', 'Memory files'], ['skills', 'Skill files'], ['sharedLinks', 'Shared links'],
+    ['sessions', 'Claude Code sessions'], ['threads', 'Project threads'], ['libraryItems', 'Artifacts and Docs'], ['memoryFiles', 'Memory files'], ['skills', 'Skill files'], ['sharedLinks', 'Shared links'],
   ];
 
   function showOutcome(outcome, target, elapsed) {

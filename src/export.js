@@ -17,7 +17,7 @@ export class Exporter {
     this.total = 0;
     this.current = '';
     this.index = [];
-    this.counts = { chats: 0, messages: 0, attachments: 0, chatFiles: 0, artifacts: 0, artifactVersions: 0, projects: 0, projectDocs: 0, projectFiles: 0, memoryFiles: 0, skills: 0, sessions: 0, threads: 0, projectsWithThreads: 0, sharedLinks: 0 };
+    this.counts = { chats: 0, messages: 0, attachments: 0, chatFiles: 0, artifacts: 0, artifactVersions: 0, projects: 0, projectDocs: 0, projectFiles: 0, memoryFiles: 0, skills: 0, sessions: 0, threads: 0, projectsWithThreads: 0, libraryItems: 0, sharedLinks: 0 };
     this.dirs = new Set();
     this.lane = Promise.resolve();
     this.authFailures = 0;
@@ -528,15 +528,62 @@ export class Exporter {
     await pool(items, 3, async ([file, url]) => {
       try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url))); } catch (e) { if (!skippable(e)) this.fail(org, 'Settings', file, e); }
     }, () => this.client.signal?.aborted);
-    // Claude Code on the web: its scheduled tasks and its cloud environments (setup script, network
-    // and environment variables). Accounts without them answer with an error, which is skipped.
+    // Claude Code on the web and the rest of the account, asked for the way claude.ai's own pages ask.
+    // Accounts without a feature answer with an error, which is skipped.
     const headers = codeHeaders(org.uuid);
-    for (const [file, url] of [['claude-code-scheduled-tasks.json', '/v1/code/triggers?limit=100'], ['claude-code-environments.json', '/v1/environment_providers']]) {
-      try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url, { headers }))); } catch (e) {
-        if (isAbort(e)) throw e;
-        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Settings', file, e);
+    const extras = [
+      ['claude-code-scheduled-tasks.json', ['/v1/code/triggers?limit=100&exclude_session_bound_one_shots=false', '/v1/code/triggers?limit=100'], headers],
+      ['claude-code-webhook-triggers.json', ['/v1/code/webhook-triggers'], headers],
+      ['claude-code-environments.json', ['/v1/environment_providers'], headers],
+      ['plugins.json', [`${B}/plugins/list-plugins?limit=1000`]],
+      ['connectors-with-connection.json', [`${B}/mcp/remote_servers_with_connection`]],
+    ];
+    for (const [file, urls, h] of extras) {
+      for (const url of urls) {
+        try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url, h ? { headers: h } : undefined))); break; } catch (e) {
+          if (isAbort(e)) throw e;
+          if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, 'Settings', file, e); break; }
+        }
       }
     }
+    await this.exportLibrary(org, root);
+  }
+
+  // Artifacts and Claude Docs in the library: the list, the folders, and each one's record. Their pages
+  // are served from another site, which this extension does not fetch from, so the content is not included.
+  async exportLibrary(org, root) {
+    const q = `org=${encodeURIComponent(org.uuid)}`;
+    const items = [];
+    try {
+      const seen = new Set();
+      let cursor = null;
+      for (let page = 0; page < 200; page++) {
+        const body = await this.client.json(`/api/frame/artifacts?rel=all&limit=48&${q}&with_folder=true&through_folders=true&kind=page,document${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        const list = Array.isArray(body) ? body : body?.artifacts || body?.data || body?.items || [];
+        let fresh = 0;
+        for (const a of list) { const id = a?.uuid || a?.id || a?.slug; if (id && !seen.has(id)) { seen.add(id); items.push(a); fresh++; } }
+        cursor = body?.next_cursor || body?.cursor || null;
+        if (!cursor || !fresh) break;
+      }
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Artifacts and Docs', 'library list', e);
+      return;
+    }
+    if (!items.length) return;
+    await this.zip.add(`${root}/library/artifacts.json`, json(items));
+    for (const [file, url] of [['folders.json', `/api/frame/folders?${q}&counts=1`], ['shared-folders.json', `/api/frame/folders?${q}&rel=shared&limit=100`]]) {
+      try { await this.zip.add(`${root}/library/${file}`, json(await this.client.json(url))); } catch (e) { if (isAbort(e)) throw e; }
+    }
+    await pool(items, 3, async (a) => {
+      const id = a.uuid || a.id || a.slug;
+      const name = `${sanitize(a.title || a.name || 'artifact', 60)} [${shortId(id)}]`;
+      try {
+        const rec = await this.client.json(`/api/frame/resident/${encodeURIComponent(id)}?${q}`);
+        await this.zip.add(`${root}/library/items/${name}.json`, json(rec), { date: toDate(a.updated_at) });
+        this.counts.libraryItems++;
+      } catch (e) { if (isAbort(e)) throw e; if (!skippable(e)) this.fail(org, 'Artifacts and Docs', name, e); }
+    }, () => this.client.signal?.aborted);
   }
 }
 
@@ -578,8 +625,9 @@ Start with index.md: it links to every exported chat.
           thread.md               your messages and Claude's replies, as you saw them
           transcript.md           the full working log; events.jsonl holds every raw event
       shared-links/               the links you shared and a snapshot of each shared chat
-      settings/                   styles, connectors, preferences, Claude Code scheduled tasks and
-                                  cloud environments (these can hold environment variables)
+      settings/                   styles, connectors, plugins, preferences, Claude Code scheduled tasks
+                                  and cloud environments (these can hold environment variables)
+      library/                    your Artifacts and Claude Docs: the list, folders and each one's record
 
 File names are cleaned so they work on any operating system; when two names collide a number is added.
 If something could not be downloaded it is listed under "failed" in manifest.json.

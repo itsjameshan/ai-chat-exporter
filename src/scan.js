@@ -109,7 +109,8 @@ async function scanOrg(client, account, org, onProgress) {
       for (const extra of ['', '&statuses=archived']) await listAll(extra);
       // The plain list leaves out sessions run by scheduled tasks and tagged sessions (Cowork, and the
       // threads of claude.ai projects). Ask for those too; a server that does not know a filter is ignored.
-      for (const extra of ['&include_trigger_sessions=true', '&exclude_tags=-', '&tags=cowork-remote&tags=cowork-local']) {
+      // These are the filters claude.ai's own pages use (seen in its requests).
+      for (const extra of ['&exclude_tags=-', '&only_trigger_sessions=true&exclude_tags=-', '&tags=cowork-remote&statuses=active&statuses=paused&statuses=failed', '&include_trigger_sessions=true']) {
         for (const status of ['', '&statuses=archived']) {
           try { await listAll(extra + status); } catch (e) {
             if (isAbort(e)) throw e;
