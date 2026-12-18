@@ -2,7 +2,7 @@
 import { CHAT_QUERY, orgBase, codeHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
-import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, branchCount } from './render.js';
+import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, branchCount } from './render.js';
 import { listChatFiles } from './scan.js';
 
 const BIG = 8 * 1024 * 1024; // files above this are streamed into the zip instead of buffered
@@ -17,7 +17,7 @@ export class Exporter {
     this.total = 0;
     this.current = '';
     this.index = [];
-    this.counts = { chats: 0, messages: 0, attachments: 0, chatFiles: 0, artifacts: 0, artifactVersions: 0, projects: 0, projectDocs: 0, projectFiles: 0, memoryFiles: 0, skills: 0, sessions: 0, sharedLinks: 0 };
+    this.counts = { chats: 0, messages: 0, attachments: 0, chatFiles: 0, artifacts: 0, artifactVersions: 0, projects: 0, projectDocs: 0, projectFiles: 0, memoryFiles: 0, skills: 0, sessions: 0, threads: 0, projectsWithThreads: 0, sharedLinks: 0 };
     this.dirs = new Set();
     this.lane = Promise.resolve();
     this.authFailures = 0;
@@ -86,7 +86,7 @@ export class Exporter {
     for (const org of scan.orgs) {
       const s = selection.orgs[org.uuid];
       if (!s) continue;
-      this.total += s.chats.size + s.projectKnowledge.size + s.sessions.size + (s.memory ? 1 : 0) + (s.skills ? 1 : 0) + (s.shares ? 1 : 0) + (s.settings ? 1 : 0);
+      this.total += s.chats.size + s.projectKnowledge.size + s.sessions.size + (s.channels?.size || 0) + (s.memory ? 1 : 0) + (s.skills ? 1 : 0) + (s.shares ? 1 : 0) + (s.settings ? 1 : 0);
     }
     this.total += 1;
     this.emit('Starting');
@@ -126,7 +126,9 @@ export class Exporter {
           uuid: o.uuid, name: o.name, folder: o.dir,
           selected: {
             chats: s.chats.size, chats_available: o.chats.length, chat_files: s.chatFiles, artifacts: s.artifacts,
-            project_knowledge: s.projectKnowledge.size, projects_available: o.projects.length, claude_code_sessions: s.sessions.size,
+            project_knowledge: s.projectKnowledge.size, projects_available: o.projects.length,
+            claude_code_sessions: o.sessions.filter((x) => x.kind !== 'project' && s.sessions.has(x.id)).length,
+            project_threads: o.sessions.filter((x) => x.kind === 'project' && s.sessions.has(x.id)).length, projects_with_threads: s.channels?.size || 0,
             memory: s.memory, skills: s.skills, builtin_skill_files: s.builtinSkills, shared_links: s.shares, settings: s.settings,
           },
         };
@@ -170,9 +172,17 @@ export class Exporter {
     }
     if (s.memory) { await this.exportMemory(org, B, root); this.step(); }
     if (s.skills) { await this.exportSkills(org, B, root, s.builtinSkills); this.step(); }
+    const groups = new Map((org.threadGroups || []).map((g) => [g.id, { ...g, dir: `${root}/projects-with-threads/${sanitize(g.name, 60)} [${shortId(g.id)}]` }]));
+    for (const g of groups.values()) {
+      if (!g.channel || !s.channels?.has(g.channel.id)) continue;
+      await this.exportChannel(org, g);
+      this.step();
+    }
     for (const sess of org.sessions) {
       if (!s.sessions.has(sess.id)) continue;
-      await this.exportSession(org, root, sess);
+      const g = sess.kind === 'project' ? groups.get(sess.group) : null;
+      if (g) await this.exportSession(org, root, sess, g);
+      else await this.exportSession(org, root, sess);
       this.step();
     }
     if (s.shares) { await this.exportShares(org, B, root); this.step(); }
@@ -403,10 +413,14 @@ export class Exporter {
     }, () => this.client.signal?.aborted);
   }
 
-  async exportSession(org, root, sess) {
-    this.emit(`Claude Code: ${sess.title}`);
+  async exportSession(org, root, sess, group = null) {
+    this.emit(`${group ? 'Project' : 'Claude Code'}: ${sess.title}`);
     const headers = codeHeaders(org.uuid);
-    const dir = this.uniqueDir(`${root}/claude-code-sessions/${isoDay(sess.created_at)} ${sanitize(sess.title, 60)} [${shortId(sess.id)}]`);
+    const isRoot = group && group.root === sess;
+    const folder = group
+      ? (isRoot ? `${group.dir}/project-chat` : `${group.dir}/threads/${isoDay(sess.created_at)} ${sanitize(sess.title, 60)} [${shortId(sess.id)}]`)
+      : `${root}/claude-code-sessions/${isoDay(sess.created_at)} ${sanitize(sess.title, 60)} [${shortId(sess.id)}]`;
+    const dir = this.uniqueDir(folder);
     const date = toDate(sess.updated_at || sess.created_at);
     let detail = null;
     try { detail = await this.client.json(`/v1/sessions/${sess.sessionId}`, { headers }); } catch (e) { if (!skippable(e)) this.fail(org, `Claude Code: ${sess.title}`, 'session details', e); }
@@ -425,8 +439,40 @@ export class Exporter {
     } catch (e) { this.fail(org, `Claude Code: ${sess.title}`, `event log (stopped after ${events.length} events)`, e); }
     await this.zip.add(`${dir}/events.jsonl`, events.map((e) => JSON.stringify(e)).join('\n') + (events.length ? '\n' : ''), { date });
     await this.zip.add(`${dir}/transcript.md`, sessionToMarkdown({ ...sess.raw, ...(detail || {}) }, events), { date });
-    this.index.push({ org: org.name, project: 'Claude Code sessions', name: sess.title, updated_at: sess.updated_at || sess.created_at, path: `${dir}/transcript.md` });
+    if (group) {
+      const kind = isRoot ? 'Project chat' : 'Thread';
+      await this.zip.add(`${dir}/thread.md`, threadToMarkdown({ ...sess.raw, ...(detail || {}), title: isRoot ? `${group.name}: project chat` : sess.title }, events, { kind, project: group.name }), { date });
+      this.index.push({ org: org.name, project: `Project: ${group.name}`, name: isRoot ? 'Project chat' : sess.title, updated_at: sess.updated_at || sess.created_at, path: `${dir}/thread.md` });
+      this.counts.threads++;
+      return;
+    }
+    const label = { scheduled: 'scheduled task run', cowork: 'Cowork' }[sess.kind] || '';
+    this.index.push({ org: org.name, project: 'Claude Code sessions', name: sess.title, updated_at: sess.updated_at || sess.created_at, path: `${dir}/transcript.md`, kind: label });
     this.counts.sessions++;
+  }
+
+  // A claude.ai project with threads: its record, its memory, and its message lists where claude.ai
+  // serves them. Each answer is saved as it comes; one that is not available is skipped.
+  async exportChannel(org, g) {
+    this.emit(`Project: ${g.name}`);
+    const headers = codeHeaders(org.uuid);
+    const id = encodeURIComponent(g.channel.id);
+    await this.zip.add(`${g.dir}/project.json`, json(g.channel.raw), { date: toDate(g.channel.updated_at) });
+    const items = [
+      ['project-details.json', `/v1/code/channels/${id}`],
+      ['project-memory.json', `/v1/code/memory/channel/${id}`],
+      ['messages.json', `/v1/code/channels/${id}/messages?limit=1000`],
+      ['threads.json', `/v1/code/channels/${id}/threads?limit=1000`],
+    ];
+    for (const [file, url] of items) {
+      try {
+        await this.zip.add(`${g.dir}/${file}`, json(await this.client.json(url, { headers })));
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, file, e);
+      }
+    }
+    this.counts.projectsWithThreads++;
   }
 
   async exportShares(org, B, root) {
@@ -461,6 +507,15 @@ export class Exporter {
     await pool(items, 3, async ([file, url]) => {
       try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url))); } catch (e) { if (!skippable(e)) this.fail(org, 'Settings', file, e); }
     }, () => this.client.signal?.aborted);
+    // Claude Code on the web: its scheduled tasks and its cloud environments (setup script, network
+    // and environment variables). Accounts without them answer with an error, which is skipped.
+    const headers = codeHeaders(org.uuid);
+    for (const [file, url] of [['claude-code-scheduled-tasks.json', '/v1/code/triggers?limit=100'], ['claude-code-environments.json', '/v1/environment_providers']]) {
+      try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url, { headers }))); } catch (e) {
+        if (isAbort(e)) throw e;
+        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Settings', file, e);
+      }
+    }
   }
 }
 
@@ -490,9 +545,17 @@ Start with index.md: it links to every exported chat.
         chats/                    the chats in this project, same layout as above
       memory/                     memory.md plus the individual memory files
       skills/                     skills.json, and a .skill file for each skill you added
-      claude-code-sessions/       session.json, events.jsonl and transcript.md for each session
+      claude-code-sessions/       session.json, events.jsonl and transcript.md for each session,
+                                  including scheduled task runs and Cowork sessions
+      projects-with-threads/<project> [id]/
+        project.json              the project as claude.ai lists it (plus memory and messages if served)
+        project-chat/             the project's own chat with Claude
+        threads/<date> <title> [id]/
+          thread.md               your messages and Claude's replies, as you saw them
+          transcript.md           the full working log; events.jsonl holds every raw event
       shared-links/               the links you shared and a snapshot of each shared chat
-      settings/                   styles, connectors, preferences
+      settings/                   styles, connectors, preferences, Claude Code scheduled tasks and
+                                  cloud environments (these can hold environment variables)
 
 File names are cleaned so they work on any operating system; when two names collide a number is added.
 If something could not be downloaded it is listed under "failed" in manifest.json.

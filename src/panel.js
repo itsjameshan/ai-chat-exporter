@@ -352,15 +352,45 @@ export function createPanel({ version = 'dev' } = {}) {
 
     const hasMemory = org.memory.chars > 0 || org.memory.entries.length > 0;
     kids.push(h('div', { class: 'grp', text: 'Also in this workspace' }));
-    if (org.sessions.length) {
+    const codeSessions = org.sessions.filter((x) => x.kind !== 'project');
+    const KIND = { scheduled: 'scheduled task', cowork: 'Cowork' };
+    if (codeSessions.length) {
+      const picked = () => codeSessions.filter((x) => s.sessions.has(x.id)).length;
       kids.push(checkRow({
-        label: 'Claude Code sessions', hint: 'Each session with its full event log',
-        meta: () => `${fmtNum(s.sessions.size)} of ${fmtNum(org.sessions.length)}`,
-        get: () => tri(s.sessions.size, org.sessions.length),
-        set: (v) => { s.sessions = new Set(v ? org.sessions.map((x) => x.id) : []); },
-        body: () => org.sessions.map((x) => checkRow({
-          label: x.title, user: true, meta: day(x.updated_at || x.created_at),
+        label: 'Claude Code sessions', hint: 'Each session with its full event log, including scheduled task and Cowork runs',
+        meta: () => `${fmtNum(picked())} of ${fmtNum(codeSessions.length)}`,
+        get: () => tri(picked(), codeSessions.length),
+        set: (v) => { for (const x of codeSessions) { if (v) s.sessions.add(x.id); else s.sessions.delete(x.id); } },
+        body: () => codeSessions.map((x) => checkRow({
+          label: x.title, user: true, meta: [KIND[x.kind], day(x.updated_at || x.created_at)].filter(Boolean).join(' \u00b7 '),
           get: () => s.sessions.has(x.id), set: (v) => { if (v) s.sessions.add(x.id); else s.sessions.delete(x.id); },
+        })),
+      }));
+    }
+    const groups = org.threadGroups || [];
+    if (groups.length) {
+      const ids = (g) => g.sessions.map((x) => x.id);
+      const pickedIn = (g) => ids(g).filter((id) => s.sessions.has(id)).length + (g.channel && s.channels.has(g.channel.id) ? 1 : 0);
+      const sizeOf = (g) => g.sessions.length + (g.channel ? 1 : 0);
+      const setGroup = (g, v) => {
+        for (const id of ids(g)) { if (v) s.sessions.add(id); else s.sessions.delete(id); }
+        if (g.channel) { if (v) s.channels.add(g.channel.id); else s.channels.delete(g.channel.id); }
+      };
+      const all = () => groups.reduce((n, g) => n + sizeOf(g), 0);
+      const picked = () => groups.reduce((n, g) => n + pickedIn(g), 0);
+      const threadCount = groups.reduce((n, g) => n + g.threads.length, 0);
+      kids.push(checkRow({
+        label: 'Projects with threads', hint: 'Each project\u2019s chat and threads: your messages, Claude\u2019s replies and the full work log',
+        meta: `${plural(groups.length, 'project')} \u00b7 ${plural(threadCount, 'thread')}`,
+        get: () => tri(picked(), all()),
+        set: (v) => { for (const g of groups) setGroup(g, v); },
+        body: () => groups.map((g) => checkRow({
+          label: g.name, user: true, meta: `${plural(g.threads.length, 'thread')}`,
+          get: () => tri(pickedIn(g), sizeOf(g)), set: (v) => setGroup(g, v),
+          body: g.sessions.length ? () => g.sessions.map((x) => checkRow({
+            label: x === g.root ? 'Project chat' : x.title, user: x !== g.root, meta: day(x.updated_at || x.created_at),
+            get: () => s.sessions.has(x.id), set: (v) => { if (v) s.sessions.add(x.id); else s.sessions.delete(x.id); },
+          })) : undefined,
         })),
       }));
     }
@@ -384,7 +414,7 @@ export function createPanel({ version = 'dev' } = {}) {
     if (org.shares.length) {
       kids.push(checkRow({ label: 'Shared links', hint: 'Links you shared, with a snapshot of each chat', meta: fmtNum(org.shares.length), get: () => s.shares, set: (v) => { s.shares = v; } }));
     }
-    kids.push(checkRow({ label: 'Settings and account', hint: 'Profile, styles, connectors, preferences', get: () => s.settings, set: (v) => { s.settings = v; } }));
+    kids.push(checkRow({ label: 'Settings and account', hint: 'Profile, styles, connectors, preferences, scheduled tasks and cloud environments', get: () => s.settings, set: (v) => { s.settings = v; } }));
 
     const obody = h('div', { class: 'obody', hidden: !startOpen }, kids);
     const ometa = h('span', { class: 'ometa' });
@@ -409,6 +439,7 @@ export function createPanel({ version = 'dev' } = {}) {
       s.chats = new Set(on ? org.chats.map((c) => c.uuid) : []);
       s.projectKnowledge = new Set(on ? org.projects.map((p) => p.uuid) : []);
       s.sessions = new Set(on ? org.sessions.map((x) => x.id) : []);
+      s.channels = new Set(on ? (org.channels || []).map((c) => c.id) : []);
       for (const k of ['chatFiles', 'artifacts', 'memory', 'skills', 'builtinSkills', 'shares', 'settings']) s[k] = on;
     }
     refresh();
@@ -532,7 +563,7 @@ export function createPanel({ version = 'dev' } = {}) {
   const COUNT_LABELS = [
     ['chats', 'Chats'], ['messages', 'Messages'], ['chatFiles', 'Files'], ['attachments', 'Pasted documents'], ['artifacts', 'Artifacts'],
     ['artifactVersions', 'Artifact versions'], ['projects', 'Projects'], ['projectDocs', 'Project documents'], ['projectFiles', 'Project files'],
-    ['sessions', 'Claude Code sessions'], ['memoryFiles', 'Memory files'], ['skills', 'Skill files'], ['sharedLinks', 'Shared links'],
+    ['sessions', 'Claude Code sessions'], ['threads', 'Project threads'], ['memoryFiles', 'Memory files'], ['skills', 'Skill files'], ['sharedLinks', 'Shared links'],
   ];
 
   function showOutcome(outcome, target, elapsed) {
