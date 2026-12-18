@@ -306,3 +306,29 @@ export function threadToMarkdown(session, events, { kind = 'Thread', project = '
   if (!shown) out.push('_No messages were found. The full log is in transcript.md and events.jsonl._');
   return out.join('\n');
 }
+
+// A project chat as claude.ai's timeline returns it: the person's and Claude's top-level messages,
+// oldest first. Threads keep their own folders; here each thread start is noted.
+export function timelineToMarkdown(name, pages, { threadTitles = new Map() } = {}) {
+  const rows = [];
+  for (const page of [pages].flat()) for (const r of page?.data || []) rows.push(r);
+  const seen = new Set();
+  const list = rows.filter((r) => r?.id && !seen.has(r.id) && seen.add(r.id)).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  const out = [`# ${name}: project chat`, ''];
+  for (const r of list) {
+    const body = String(r.body ?? '');
+    let event = null;
+    if (body.startsWith('{')) { try { event = JSON.parse(body); } catch { /* plain text */ } }
+    if (event?.kind) {
+      const title = threadTitles.get(event.thread_root_id) || event.title || '';
+      out.push(`_${when(r.created_at)}: ${event.kind.replace(/_/g, ' ')}${title ? `: ${title}` : ''}_`, '');
+      continue;
+    }
+    const who = r.author_session_id || r.author_agent_id ? 'Claude' : (r.author_name || r.author?.display_name || 'You');
+    const replies = Number(r.reply_count) || 0;
+    out.push('---', '', `## ${who}  ·  ${when(r.created_at)}`, '', body, '');
+    if (replies) out.push(`_${replies} ${replies === 1 ? 'reply' : 'replies'} in a thread_`, '');
+  }
+  if (!list.length) out.push('_The timeline was empty._');
+  return out.join('\n');
+}

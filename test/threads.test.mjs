@@ -15,7 +15,7 @@ const PLAIN = [sess('plain')];
 const HIDDEN = [
   sess('coord0000000000000', { title: 'Coordinator', origin: 'claude-in-hearth' }),
   sess('thread1', { title: 'Fix Safari export button', origin: 'claude-in-hearth', parent_session_id: 'session_coord0000000000000' }),
-  sess('sched', { title: 'Nightly report', trigger_id: 'trig_1' }),
+  sess('sched', { title: 'Nightly report', origin: 'scheduled_trigger', tags: ['config:hearth-routine-fire'] }),
   sess('cowork', { title: 'Sort my files', tags: ['cowork-remote'] }),
 ];
 const wake = (from, text, id) => `<wake reason="mention">\n  <project id="${CHAN}" name="My &amp; project" type="project">\n    <thread ts="cmsg_root">\n      <message trigger="true" from="${from}" trust="principal" author="Dana" id="${id}" sent-at="2026-12-01T10:00:00Z">${text}</message>\n    </thread>\n  </project>\n</wake>`;
@@ -54,7 +54,7 @@ async function fakeFetch(input, init = {}) {
   if (p.startsWith('/v1/sessions/')) return ok({ session_status: 'idle' });
   if (p === `/v1/code/channels/${CHAN}`) return ok({ id: CHAN, name: 'My & project', instructions: 'be brief', ambient_session_id: 'session_coord0000000000000' });
   if (p === `/v1/code/channels/${CHAN}/timeline`) return ok({ data: [{ id: 'cmsg_1', text: 'hi' }, { id: 'cmsg_2', bound_session_id: 'session_unlisted00000000000' }] });
-  if (p === '/v1/code/sessions/session_unlisted00000000000') return ok({ id: 'cse_unlisted00000000000', title: 'Thread the list left out', created_at: '2026-12-01T11:00:00Z' });
+  if (p === '/v1/code/sessions/session_unlisted00000000000') return ok({ response_shape: { id: 'cse_unlisted00000000000', title: 'Thread the list left out', created_at: '2026-12-01T11:00:00Z', created_for_hearth_channel_id: CHAN } });
   if (p === '/v1/code/sessions/session_coord0000000000000') return ok({ id: 'cse_coord0000000000000', title: 'Ambient' });
   if (p === `/v1/code/memory/channel/${CHAN}`) return ok({ files: [] });
   if (p === '/v1/code/triggers') return ok({ data: [{ id: 'trig_1', name: 'Nightly report' }] });
@@ -68,6 +68,7 @@ assert.deepEqual(org.warnings, [], 'a filter the server refuses is not a warning
 const kinds = Object.fromEntries(org.sessions.map((s) => [s.id, s.kind]));
 assert.deepEqual(kinds, { cse_plain: 'code', cse_coord0000000000000: 'project', cse_thread1: 'project', cse_sched: 'scheduled', cse_cowork: 'cowork', cse_unlisted00000000000: 'project' });
 assert.ok(seen.includes('/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200'), 'the project list is asked for the way claude.ai asks');
+assert.equal(org.sessions.find((x) => x.id === 'cse_unlisted00000000000').title, 'Thread the list left out', 'a session fetched by id is unwrapped');
 assert.equal(org.threadGroups.length, 1, 'the coordinator, its thread and the listed project are one project');
 const g = org.threadGroups[0];
 assert.equal(g.name, 'My & project');
@@ -83,7 +84,7 @@ const manifest = await new Exporter({ client, scan, selection: sel, zip }).run()
 assert.deepEqual(manifest.failed, []);
 const names = [...files.keys()];
 const base = `Personal/projects-with-threads/My & project [${CHAN.slice(5, 13)}]`;
-for (const n of ['project.json', 'project-details.json', 'project-memory.json', 'timeline.json', 'project-chat/thread.md', 'project-chat/events.jsonl']) assert.ok(names.includes(`${base}/${n}`), `${base}/${n}`);
+for (const n of ['project.json', 'project-details.json', 'project-memory.json', 'timeline.json', 'project-chat.md', 'project-chat/thread.md', 'project-chat/events.jsonl']) assert.ok(names.includes(`${base}/${n}`), `${base}/${n}`);
 const threadMd = names.find((n) => n.startsWith(`${base}/threads/`) && n.includes('Fix Safari') && n.endsWith('/thread.md'));
 assert.ok(threadMd, 'thread folder');
 const md = files.get(threadMd);

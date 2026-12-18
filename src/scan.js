@@ -179,10 +179,10 @@ async function scanOrg(client, account, org, onProgress) {
 // What started a Claude Code session: a claude.ai project (its project chat and threads), a scheduled
 // task, Cowork, or a person in Claude Code.
 export function sessionKind(s) {
-  const origin = String(s.origin || s.session_context?.origin || '');
+  const origin = String(s.origin || s.config?.origin || s.session_context?.origin || '');
   const tags = (s.tags || []).map(String);
-  if (/hearth/i.test(origin) || tags.some((t) => /hearth/i.test(t))) return 'project';
   if (s.trigger_id || s.trigger?.id || /trigger|schedul|routine/i.test(origin)) return 'scheduled';
+  if (/hearth/i.test(origin) || s.created_for_hearth_channel_id || s.hearth_binding) return 'project';
   if (tags.some((t) => /^cowork/i.test(t)) || /cowork/i.test(origin)) return 'cowork';
   return 'code';
 }
@@ -213,7 +213,8 @@ async function findChannelSessions(client, org) {
   });
   await pool([...extra.values()], 3, async ({ sid, ch }) => {
     try {
-      const r = await client.json(`/v1/code/sessions/${sid}`, { headers });
+      const got = await client.json(`/v1/code/sessions/${sid}`, { headers });
+      const r = got?.response_shape || got?.session || got || {};
       const id = r.id && String(r.id).startsWith('cse_') ? r.id : `cse_${sid.slice('session_'.length)}`;
       org.sessions.push({
         id, sessionId: sid, title: r.title || 'Untitled session', created_at: r.created_at, updated_at: r.updated_at || r.last_event_at,
@@ -244,7 +245,7 @@ async function findProjectIds(client, org) {
 export function groupThreads(org) {
   const sessions = org.sessions.filter((s) => s.kind === 'project');
   const bySessionId = new Map(org.sessions.map((s) => [s.sessionId, s]));
-  const channelIn = (s) => s.channel || (JSON.stringify(s.raw || {}).match(/"(chan_[A-Za-z0-9_-]+)"/) || [])[1] || null;
+  const channelIn = (s) => s.channel || s.raw?.created_for_hearth_channel_id || (JSON.stringify(s.raw || {}).match(/"(chan_[A-Za-z0-9_-]+)"/) || [])[1] || null;
   const groups = new Map();
   for (const ch of org.channels || []) groups.set(ch.id, { id: ch.id, name: ch.name, channel: ch, root: null, threads: [] });
   for (const s of sessions) {

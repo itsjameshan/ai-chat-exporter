@@ -2,7 +2,7 @@
 import { CHAT_QUERY, orgBase, codeHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
-import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, branchCount } from './render.js';
+import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, timelineToMarkdown, branchCount } from './render.js';
 import { listChatFiles } from './scan.js';
 
 const BIG = 8 * 1024 * 1024; // files above this are streamed into the zip instead of buffered
@@ -488,7 +488,11 @@ export class Exporter {
         this.emit();
       }
     } catch (e) { if (!pages.length) skip('timeline.json', e); else this.fail(org, `Project: ${g.name}`, `timeline (stopped after ${pages.length} pages)`, e); }
-    if (pages.length) await save('timeline.json', pages.length === 1 ? pages[0] : pages);
+    if (pages.length) {
+      await save('timeline.json', pages.length === 1 ? pages[0] : pages);
+      await this.zip.add(`${g.dir}/project-chat.md`, timelineToMarkdown(g.name, pages));
+      this.index.push({ org: org.name, project: `Project: ${g.name}`, name: 'Project chat (timeline)', updated_at: g.channel.updated_at || '', path: `${g.dir}/project-chat.md` });
+    }
     this.counts.projectsWithThreads++;
   }
 
@@ -566,6 +570,7 @@ Start with index.md: it links to every exported chat.
                                   including scheduled task runs and Cowork sessions
       projects-with-threads/<project> [id]/
         project.json, project-details.json, project-config.json, project-memory.json
+        project-chat.md           the project chat as you saw it, from its timeline
         timeline.json             the project chat's messages and thread starts, as claude.ai returns them
         attachments.json, pull-requests.json
         project-chat/             the project's own chat with Claude
