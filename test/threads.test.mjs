@@ -58,6 +58,7 @@ async function fakeFetch(input, init = {}) {
   if (p === '/v1/code/sessions/session_coord0000000000000') return ok({ id: 'cse_coord0000000000000', title: 'Ambient' });
   if (p === `/v1/code/memory/channel/${CHAN}`) return ok({ files: [] });
   if (p === '/v1/code/triggers') return ok({ data: [{ id: 'trig_1', name: 'Nightly report' }] });
+  if (p === `/v1/environment_providers/private/organizations/${ORG}/environments`) return ok({ environments: [{ id: 'env_1', name: 'Default' }] });
   if (p === '/api/frame/artifacts') return ok({ artifacts: q.get('cursor') ? [] : [{ uuid: 'art-1', title: 'PR audit', updated_at: '2026-12-01T00:00:00Z' }] });
   if (p === '/api/frame/resident/art-1') return ok({ uuid: 'art-1', title: 'PR audit', versions: [] });
   return nf();
@@ -99,6 +100,7 @@ assert.ok(names.some((n) => /^Personal\/claude-code-sessions\/.*Nightly report/.
 assert.ok(names.some((n) => /^Personal\/claude-code-sessions\/.*Sort my files/.test(n)), 'Cowork session exported');
 assert.ok(names.includes('Personal/settings/claude-code-scheduled-tasks.json'));
 assert.ok(names.includes('Personal/library/artifacts.json'));
+assert.ok(names.includes('Personal/settings/claude-code-environments.json'));
 assert.ok(names.some((n) => /^Personal\/library\/items\/PR audit \[art1\]\.json$/.test(n)), 'each library item has its record');
 assert.equal(manifest.counts.threads, 3);
 assert.equal(manifest.counts.sessions, 3);

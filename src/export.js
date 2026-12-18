@@ -534,7 +534,7 @@ export class Exporter {
     const extras = [
       ['claude-code-scheduled-tasks.json', ['/v1/code/triggers?limit=100&exclude_session_bound_one_shots=false', '/v1/code/triggers?limit=100'], headers],
       ['claude-code-webhook-triggers.json', ['/v1/code/webhook-triggers'], headers],
-      ['claude-code-environments.json', ['/v1/environment_providers'], headers],
+      ['claude-code-environments.json', [`/v1/environment_providers/private/organizations/${encodeURIComponent(org.uuid)}/environments?limit=1000`], headers],
       ['plugins.json', [`${B}/plugins/list-plugins?limit=1000`]],
       ['connectors-with-connection.json', [`${B}/mcp/remote_servers_with_connection`]],
     ];
