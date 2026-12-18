@@ -132,7 +132,8 @@ async function scanOrg(client, account, org, onProgress) {
       // treat a refusal of both as "not available": the threads are still found from the sessions.
       let base = null;
       let body = null;
-      for (const url of ['/v1/code/channels?limit=100', '/v1/code/channels']) {
+      // claude.ai's own project list asks with these parameters; the shorter forms are fallbacks.
+      for (const url of ['/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200', '/v1/code/channels?limit=100', '/v1/code/channels']) {
         try { body = await client.json(url, { headers }); base = url; break; } catch (e) {
           if (isAbort(e)) throw e;
           if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
@@ -149,7 +150,7 @@ async function scanOrg(client, account, org, onProgress) {
         }
       }
       org.channels = [...byId.values()].map((c) => ({
-        id: c.id || c.channel_id, name: c.name || c.title || 'Untitled project', created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c,
+        id: c.id || c.channel_id, name: c.name || c.title || c.display_name || 'Untitled project', created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c,
       }));
     }),
     part('shared links', async () => {
@@ -158,6 +159,9 @@ async function scanOrg(client, account, org, onProgress) {
     }),
   ]);
 
+  if (org.channels.length) {
+    try { await findChannelSessions(client, org); } catch (e) { if (isAbort(e)) throw e; org.warnings.push(`Could not read every project thread: ${errText(e)}`); }
+  }
   await findProjectIds(client, org);
   groupThreads(org);
 
@@ -183,10 +187,47 @@ export function sessionKind(s) {
   return 'code';
 }
 
+const SESSION_IDS = /\b(?:session|cse)_[A-Za-z0-9]{16,}\b/g;
+const toSessionId = (id) => `session_${String(id).split('_').slice(1).join('_')}`;
+
+// A project's chat and threads run as Claude Code sessions, and the plain session list may leave them
+// out. The project's record and its timeline name them, so read those and fetch any session missing.
+async function findChannelSessions(client, org) {
+  const headers = codeHeaders(org.uuid);
+  const known = new Set(org.sessions.map((x) => x.sessionId));
+  const extra = new Map();
+  await pool(org.channels, 3, async (ch) => {
+    const read = async (url) => { try { return await client.json(url, { headers }); } catch (e) { if (isAbort(e)) throw e; return null; } };
+    const detail = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}`);
+    const timeline = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200`);
+    ch.detail = detail;
+    const rootIds = new Set((JSON.stringify(detail || ch.raw).match(SESSION_IDS) || []).map(toSessionId));
+    const allIds = new Set([...rootIds, ...(JSON.stringify(timeline || {}).match(SESSION_IDS) || []).map(toSessionId)]);
+    ch.rootSessionIds = rootIds;
+    for (const sid of allIds) {
+      const s = org.sessions.find((x) => x.sessionId === sid);
+      if (s) { s.channel = ch.id; s.channelName = ch.name; s.kind = 'project'; continue; }
+      if (known.has(sid) || extra.has(sid)) continue;
+      extra.set(sid, { sid, ch });
+    }
+  });
+  await pool([...extra.values()], 3, async ({ sid, ch }) => {
+    try {
+      const r = await client.json(`/v1/code/sessions/${sid}`, { headers });
+      const id = r.id && String(r.id).startsWith('cse_') ? r.id : `cse_${sid.slice('session_'.length)}`;
+      org.sessions.push({
+        id, sessionId: sid, title: r.title || 'Untitled session', created_at: r.created_at, updated_at: r.updated_at || r.last_event_at,
+        status: r.session_status || r.status, kind: 'project', parent: r.parent_session_id || null, channel: ch.id, channelName: ch.name, raw: r,
+      });
+    } catch (e) { if (isAbort(e)) throw e; }
+  });
+  org.sessions.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+}
+
 // A project session's first events name its project (chan_...). Read them for the sessions that start
 // a project chat, so their threads can be put under the right project with its name.
 async function findProjectIds(client, org) {
-  const roots = org.sessions.filter((s) => s.kind === 'project' && !s.parent && !/"chan_/.test(JSON.stringify(s.raw || {})));
+  const roots = org.sessions.filter((s) => s.kind === 'project' && !s.parent && !s.channel && !/"chan_/.test(JSON.stringify(s.raw || {})));
   if (!roots.length) return;
   const headers = codeHeaders(org.uuid);
   await pool(roots, 3, async (s) => {
@@ -210,6 +251,8 @@ export function groupThreads(org) {
     let root = s;
     for (let i = 0; i < 8 && root.parent && bySessionId.get(root.parent)?.kind === 'project'; i++) root = bySessionId.get(root.parent);
     const key = channelIn(s) || channelIn(root) || root.parent || root.sessionId;
+    const listed = (org.channels || []).find((c) => c.id === key);
+    if (listed?.rootSessionIds?.size && !s.parent && !listed.rootSessionIds.has(s.sessionId)) s.parent = [...listed.rootSessionIds][0];
     if (!groups.has(key)) groups.set(key, { id: key, name: root.channelName || '', channel: null, root: null, threads: [] });
     const g = groups.get(key);
     if (s === root && !s.parent && !g.root) g.root = s;

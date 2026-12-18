@@ -458,20 +458,37 @@ export class Exporter {
     const headers = codeHeaders(org.uuid);
     const id = encodeURIComponent(g.channel.id);
     await this.zip.add(`${g.dir}/project.json`, json(g.channel.raw), { date: toDate(g.channel.updated_at) });
+    const B = `/v1/code/channels/${id}`;
     const items = [
-      ['project-details.json', `/v1/code/channels/${id}`],
+      ['project-details.json', B],
+      ['project-config.json', `${B}/config`],
       ['project-memory.json', `/v1/code/memory/channel/${id}`],
-      ['messages.json', `/v1/code/channels/${id}/messages?limit=1000`],
-      ['threads.json', `/v1/code/channels/${id}/threads?limit=1000`],
+      ['attachments.json', `${B}/attachments?limit=200`],
+      ['pull-requests.json', `${B}/pull_requests?limit=50`],
     ];
+    const save = async (file, data) => this.zip.add(`${g.dir}/${file}`, json(data));
+    const skip = (file, e) => {
+      if (isAbort(e)) throw e;
+      if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, file, e);
+    };
     for (const [file, url] of items) {
-      try {
-        await this.zip.add(`${g.dir}/${file}`, json(await this.client.json(url, { headers })));
-      } catch (e) {
-        if (isAbort(e)) throw e;
-        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, file, e);
-      }
+      try { await save(file, await this.client.json(url, { headers })); } catch (e) { skip(file, e); }
     }
+    // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
+    const pages = [];
+    try {
+      const seen = new Set();
+      let cursor = null;
+      for (let page = 0; page < 500; page++) {
+        const body = await this.client.json(`${B}/timeline?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
+        pages.push(body);
+        cursor = body?.next_cursor || body?.cursor?.next || null;
+        if (!cursor || seen.has(cursor)) break;
+        seen.add(cursor);
+        this.emit();
+      }
+    } catch (e) { if (!pages.length) skip('timeline.json', e); else this.fail(org, `Project: ${g.name}`, `timeline (stopped after ${pages.length} pages)`, e); }
+    if (pages.length) await save('timeline.json', pages.length === 1 ? pages[0] : pages);
     this.counts.projectsWithThreads++;
   }
 
@@ -548,7 +565,9 @@ Start with index.md: it links to every exported chat.
       claude-code-sessions/       session.json, events.jsonl and transcript.md for each session,
                                   including scheduled task runs and Cowork sessions
       projects-with-threads/<project> [id]/
-        project.json              the project as claude.ai lists it (plus memory and messages if served)
+        project.json, project-details.json, project-config.json, project-memory.json
+        timeline.json             the project chat's messages and thread starts, as claude.ai returns them
+        attachments.json, pull-requests.json
         project-chat/             the project's own chat with Claude
         threads/<date> <title> [id]/
           thread.md               your messages and Claude's replies, as you saw them

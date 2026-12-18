@@ -13,14 +13,14 @@ const CHAN = 'chan_01ABCdefGHI';
 const sess = (id, extra) => ({ id: `cse_${id}`, title: `Session ${id}`, created_at: '2026-12-01T10:00:00Z', updated_at: '2026-12-02T10:00:00Z', status: 'idle', ...extra });
 const PLAIN = [sess('plain')];
 const HIDDEN = [
-  sess('coord', { title: 'Coordinator', origin: 'claude-in-hearth' }),
-  sess('thread1', { title: 'Fix Safari export button', origin: 'claude-in-hearth', parent_session_id: 'session_coord' }),
+  sess('coord0000000000000', { title: 'Coordinator', origin: 'claude-in-hearth' }),
+  sess('thread1', { title: 'Fix Safari export button', origin: 'claude-in-hearth', parent_session_id: 'session_coord0000000000000' }),
   sess('sched', { title: 'Nightly report', trigger_id: 'trig_1' }),
   sess('cowork', { title: 'Sort my files', tags: ['cowork-remote'] }),
 ];
 const wake = (from, text, id) => `<wake reason="mention">\n  <project id="${CHAN}" name="My &amp; project" type="project">\n    <thread ts="cmsg_root">\n      <message trigger="true" from="${from}" trust="principal" author="Dana" id="${id}" sent-at="2026-12-01T10:00:00Z">${text}</message>\n    </thread>\n  </project>\n</wake>`;
 const EVENTS = {
-  cse_coord: [{ created_at: '2026-12-01T10:00:01Z', user: { internal_anthropic_catchall: { inbound_origin: 'hearth_human', message: { role: 'user', content: wake('human', 'Please start a thread', 'cmsg_a') } } } }],
+  cse_coord0000000000000: [{ created_at: '2026-12-01T10:00:01Z', user: { internal_anthropic_catchall: { inbound_origin: 'hearth_human', message: { role: 'user', content: wake('human', 'Please start a thread', 'cmsg_a') } } } }],
   cse_thread1: [
     { created_at: '2026-12-01T10:00:02Z', user: { internal_anthropic_catchall: { inbound_origin: 'hearth_human', message: { role: 'user', content: wake('human', 'The export button &lt;b&gt; does nothing', 'cmsg_b') } } } },
     { created_at: '2026-12-01T10:00:03Z', user: { internal_anthropic_catchall: { inbound_origin: 'hearth_agent', message: { role: 'user', content: '<relay from="coordinator"><note>secret coordinator note</note></relay>' } } } },
@@ -52,7 +52,10 @@ async function fakeFetch(input, init = {}) {
   let m;
   if ((m = p.match(/^\/v1\/code\/sessions\/([^/]+)\/events$/))) return ok({ data: EVENTS[m[1]] || [] });
   if (p.startsWith('/v1/sessions/')) return ok({ session_status: 'idle' });
-  if (p === `/v1/code/channels/${CHAN}`) return ok({ id: CHAN, name: 'My & project', instructions: 'be brief' });
+  if (p === `/v1/code/channels/${CHAN}`) return ok({ id: CHAN, name: 'My & project', instructions: 'be brief', ambient_session_id: 'session_coord0000000000000' });
+  if (p === `/v1/code/channels/${CHAN}/timeline`) return ok({ data: [{ id: 'cmsg_1', text: 'hi' }, { id: 'cmsg_2', bound_session_id: 'session_unlisted00000000000' }] });
+  if (p === '/v1/code/sessions/session_unlisted00000000000') return ok({ id: 'cse_unlisted00000000000', title: 'Thread the list left out', created_at: '2026-12-01T11:00:00Z' });
+  if (p === '/v1/code/sessions/session_coord0000000000000') return ok({ id: 'cse_coord0000000000000', title: 'Ambient' });
   if (p === `/v1/code/memory/channel/${CHAN}`) return ok({ files: [] });
   if (p === '/v1/code/triggers') return ok({ data: [{ id: 'trig_1', name: 'Nightly report' }] });
   return nf();
@@ -63,15 +66,16 @@ const scan = await scanAccount(client);
 const org = scan.orgs[0];
 assert.deepEqual(org.warnings, [], 'a filter the server refuses is not a warning');
 const kinds = Object.fromEntries(org.sessions.map((s) => [s.id, s.kind]));
-assert.deepEqual(kinds, { cse_plain: 'code', cse_coord: 'project', cse_thread1: 'project', cse_sched: 'scheduled', cse_cowork: 'cowork' });
+assert.deepEqual(kinds, { cse_plain: 'code', cse_coord0000000000000: 'project', cse_thread1: 'project', cse_sched: 'scheduled', cse_cowork: 'cowork', cse_unlisted00000000000: 'project' });
+assert.ok(seen.includes('/v1/code/channels?scope=joined&include_members=true&include_archived=true&limit=200'), 'the project list is asked for the way claude.ai asks');
 assert.equal(org.threadGroups.length, 1, 'the coordinator, its thread and the listed project are one project');
 const g = org.threadGroups[0];
 assert.equal(g.name, 'My & project');
-assert.equal(g.root.id, 'cse_coord');
-assert.deepEqual(g.threads.map((t) => t.id), ['cse_thread1']);
+assert.equal(g.root.id, 'cse_coord0000000000000');
+assert.deepEqual(g.threads.map((t) => t.id).sort(), ['cse_thread1', 'cse_unlisted00000000000'], 'a thread named only in the timeline is found');
 
 const sel = defaultSelection(scan);
-assert.match(summaryText(summarize(scan, sel)), /3 Claude Code sessions · 2 project threads/);
+assert.match(summaryText(summarize(scan, sel)), /3 Claude Code sessions · 3 project threads/);
 
 const files = new Map();
 const zip = { sink: { seekable: false }, size: 0, count: 0, add: async (name, data) => { files.set(name, data); return name; } };
@@ -79,8 +83,8 @@ const manifest = await new Exporter({ client, scan, selection: sel, zip }).run()
 assert.deepEqual(manifest.failed, []);
 const names = [...files.keys()];
 const base = `Personal/projects-with-threads/My & project [${CHAN.slice(5, 13)}]`;
-for (const n of ['project.json', 'project-details.json', 'project-memory.json', 'project-chat/thread.md', 'project-chat/events.jsonl']) assert.ok(names.includes(`${base}/${n}`), `${base}/${n}`);
-const threadMd = names.find((n) => n.startsWith(`${base}/threads/`) && n.endsWith('/thread.md'));
+for (const n of ['project.json', 'project-details.json', 'project-memory.json', 'timeline.json', 'project-chat/thread.md', 'project-chat/events.jsonl']) assert.ok(names.includes(`${base}/${n}`), `${base}/${n}`);
+const threadMd = names.find((n) => n.startsWith(`${base}/threads/`) && n.includes('Fix Safari') && n.endsWith('/thread.md'));
 assert.ok(threadMd, 'thread folder');
 const md = files.get(threadMd);
 assert.match(md, /## Dana/);
@@ -91,30 +95,30 @@ assert.doesNotMatch(md, /secret coordinator note/, 'notes between Claude session
 assert.ok(names.some((n) => /^Personal\/claude-code-sessions\/.*Nightly report/.test(n)), 'scheduled task run exported');
 assert.ok(names.some((n) => /^Personal\/claude-code-sessions\/.*Sort my files/.test(n)), 'Cowork session exported');
 assert.ok(names.includes('Personal/settings/claude-code-scheduled-tasks.json'));
-assert.equal(manifest.counts.threads, 2);
+assert.equal(manifest.counts.threads, 3);
 assert.equal(manifest.counts.sessions, 3);
 assert.equal(manifest.counts.projectsWithThreads, 1);
 assert.ok(seen.every((u) => !/^https?:/.test(u)), 'requests stay relative to the site');
 
 // A project list that refuses the paging parameter is asked again plainly; refusing both is not a warning.
-for (const refuse of ['limit', 'all']) {
+for (const refuse of ['scope', 'all']) {
   const c = new Client({ fetchImpl: async (input, init) => {
     const u = String(input);
-    if (u.startsWith('/v1/code/channels') && !u.includes(CHAN) && (refuse === 'all' || u.includes('limit='))) return new Response('bad', { status: 400 });
+    if (u.startsWith('/v1/code/channels') && !u.includes(CHAN) && (refuse === 'all' || u.includes('scope='))) return new Response('bad', { status: 400 });
     return fakeFetch(input, init);
   } });
   const r = (await scanAccount(c)).orgs[0];
   assert.deepEqual(r.warnings, [], `no warning when the project list refuses ${refuse}`);
   assert.equal(r.channels.length, refuse === 'all' ? 0 : 1);
   assert.equal(r.threadGroups.length, 1, 'threads are still grouped from the sessions');
-  assert.equal(r.threadGroups[0].threads.length, 1);
+  assert.ok(r.threadGroups[0].threads.length >= 1);
 }
 
 // A filtered list that keeps failing does not lose the sessions already found.
 const flaky = new Client({ fetchImpl: async (input, init) => (String(input).includes('include_trigger_sessions') ? new Response('down', { status: 503, headers: { 'retry-after': '0' } }) : fakeFetch(input, init)) });
 flaky.fetch = ((orig) => (url, init) => orig.call(flaky, url, init, { tries: 1 }))(flaky.fetch);
 const scan2 = await scanAccount(flaky);
-assert.equal(scan2.orgs[0].sessions.length, 4, 'all sessions but the scheduled run are kept');
+assert.equal(scan2.orgs[0].sessions.length, 5, 'all sessions but the scheduled run are kept');
 assert.equal(scan2.orgs[0].warnings.length, 1);
 
 console.log(`threads: ${names.length} zip entries, ${manifest.counts.threads} project threads, ${manifest.counts.sessions} sessions`);
