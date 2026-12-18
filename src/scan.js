@@ -111,7 +111,12 @@ async function scanOrg(client, account, org, onProgress) {
       // threads of claude.ai projects). Ask for those too; a server that does not know a filter is ignored.
       for (const extra of ['&include_trigger_sessions=true', '&exclude_tags=-', '&tags=cowork-remote&tags=cowork-local']) {
         for (const status of ['', '&statuses=archived']) {
-          try { await listAll(extra + status); } catch (e) { if (isAbort(e) || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e; }
+          try { await listAll(extra + status); } catch (e) {
+            if (isAbort(e)) throw e;
+            // Keep the sessions found so far; only a refused filter (4xx) goes unmentioned.
+            const w = `Could not read every Claude Code session: ${errText(e)}`;
+            if (!(e instanceof ApiError && e.status >= 400 && e.status < 500) && !org.warnings.some((x) => x.startsWith(w.slice(0, 43)))) org.warnings.push(w);
+          }
         }
       }
       org.sessions = [...byId.values()].map((s) => ({

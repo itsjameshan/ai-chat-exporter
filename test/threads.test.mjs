@@ -96,4 +96,11 @@ assert.equal(manifest.counts.sessions, 3);
 assert.equal(manifest.counts.projectsWithThreads, 1);
 assert.ok(seen.every((u) => !/^https?:/.test(u)), 'requests stay relative to the site');
 
+// A filtered list that keeps failing does not lose the sessions already found.
+const flaky = new Client({ fetchImpl: async (input, init) => (String(input).includes('include_trigger_sessions') ? new Response('down', { status: 503, headers: { 'retry-after': '0' } }) : fakeFetch(input, init)) });
+flaky.fetch = ((orig) => (url, init) => orig.call(flaky, url, init, { tries: 1 }))(flaky.fetch);
+const scan2 = await scanAccount(flaky);
+assert.equal(scan2.orgs[0].sessions.length, 4, 'all sessions but the scheduled run are kept');
+assert.equal(scan2.orgs[0].warnings.length, 1);
+
 console.log(`threads: ${names.length} zip entries, ${manifest.counts.threads} project threads, ${manifest.counts.sessions} sessions`);
