@@ -119,6 +119,7 @@ export function createPanel({ version = 'dev' } = {}) {
   let exportAc = null;
   let exporting = false;
   let phase = 'scan';
+  let saveMsg = '';
   let refreshTimer = null;
   const updaters = new Set();
 
@@ -451,7 +452,7 @@ export function createPanel({ version = 'dev' } = {}) {
     updaters.clear();
     const sum = h('div', { class: 'sum' });
     const note = h('div', { class: 'note' });
-    const go = h('button', { class: 'btn primary', text: 'Download', onclick: () => startExport() });
+    const go = h('button', { class: 'btn primary', text: 'Download', onclick: () => startExport((msg) => { saveMsg = msg; refresh(); }) });
     const presets = h('div', { class: 'presets' }, 'Tick:',
       h('button', { class: 'link', text: 'My things', title: 'Everything of yours; teammates\u2019 projects left out', onclick: () => applyPreset('mine') }),
       h('button', { class: 'link', text: 'Everything', onclick: () => applyPreset('all') }),
@@ -463,7 +464,7 @@ export function createPanel({ version = 'dev' } = {}) {
       const t = summarize(scan, sel);
       sum.textContent = summaryText(t);
       const sizing = scan.orgs.some((o) => o.sizing.state === 'running');
-      note.textContent = !t.anything ? 'Tick something to download.'
+      note.textContent = saveMsg && t.anything ? saveMsg : !t.anything ? 'Tick something to download.'
         : sizing ? 'Still adding up file sizes. You can start now.'
           : 'One zip, saved where you choose. Nothing in your account is changed.';
       go.disabled = !t.anything;
@@ -475,13 +476,19 @@ export function createPanel({ version = 'dev' } = {}) {
 
   const warnLeaving = (e) => { e.preventDefault(); e.returnValue = ''; };
 
-  async function startExport() {
+  async function startExport(say = () => {}) {
     if (exporting) return;
     const picked = summarize(scan, sel);
     if (!picked.anything) return;
     const fileName = `claude-export-${new Date().toISOString().slice(0, 10)}.zip`;
+    // Say what is happening: the save window can open behind other windows or on another desktop.
+    say('Choose where to save the zip in the save window. If you do not see it, look behind this window.');
     const target = await openTarget(fileName); // must be the first await: the save dialog needs the click
-    if (!target) return;
+    say('');
+    if (!target) {
+      say('The save window was closed, so nothing was downloaded. Click Download to try again.');
+      return;
+    }
 
     sizeAc?.abort();
     const ac = new AbortController();
