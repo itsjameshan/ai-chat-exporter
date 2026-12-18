@@ -13,6 +13,7 @@ export class Exporter {
   constructor({ client, scan, selection, zip, onProgress = () => {}, version = '' }) {
     Object.assign(this, { client, scan, selection, zip, onProgress, version });
     this.failed = [];
+    this.skipped = []; // optional parts claude.ai declined (4xx), kept so a later fix can see why
     this.done = 0;
     this.total = 0;
     this.current = '';
@@ -136,6 +137,7 @@ export class Exporter {
       counts: this.counts,
       zip_entries: this.zip.count + 1,
       failed: this.failed,
+      not_available: this.skipped,
     };
   }
 
@@ -535,7 +537,7 @@ export class Exporter {
       ['claude-code-scheduled-tasks.json', ['/v1/code/triggers?limit=100&exclude_session_bound_one_shots=false', '/v1/code/triggers?limit=100'], headers],
       ['claude-code-webhook-triggers.json', ['/v1/code/webhook-triggers'], headers],
       ['claude-code-environments.json', [`/v1/environment_providers/private/organizations/${encodeURIComponent(org.uuid)}/environments?limit=1000`], headers],
-      ['plugins.json', [`${B}/plugins/list-plugins?limit=1000`]],
+      ['plugins.json', [`${B}/plugins/list-plugins?enabled_only=true&limit=1000`]],
       ['connectors-with-connection.json', [`${B}/mcp/remote_servers_with_connection`]],
     ];
     for (const [file, urls, h] of extras) {
@@ -543,6 +545,7 @@ export class Exporter {
         try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url, h ? { headers: h } : undefined))); break; } catch (e) {
           if (isAbort(e)) throw e;
           if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, 'Settings', file, e); break; }
+          this.skipped.push({ organization: org.name, item: file, error: errText(e) });
         }
       }
     }
@@ -558,7 +561,7 @@ export class Exporter {
       const seen = new Set();
       let cursor = null;
       for (let page = 0; page < 200; page++) {
-        const body = await this.client.json(`/api/frame/artifacts?rel=all&limit=48&${q}&with_folder=true&through_folders=true&kind=page,document${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+        const body = await this.client.json(`/api/frame/artifacts?rel=all&empty=exclude&limit=48&${q}&with_folder=true&through_folders=true&kind=page,document${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
         const list = Array.isArray(body) ? body : body?.artifacts || body?.data || body?.items || [];
         let fresh = 0;
         for (const a of list) { const id = a?.uuid || a?.id || a?.slug; if (id && !seen.has(id)) { seen.add(id); items.push(a); fresh++; } }
@@ -568,6 +571,7 @@ export class Exporter {
     } catch (e) {
       if (isAbort(e)) throw e;
       if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, 'Artifacts and Docs', 'library list', e);
+      else this.skipped.push({ organization: org.name, item: 'Artifacts and Docs library', error: errText(e) });
       return;
     }
     if (!items.length) return;
