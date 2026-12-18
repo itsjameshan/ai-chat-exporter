@@ -108,7 +108,7 @@ with that in mind.
 
     npm install
     node build.mjs        # writes the loadable extension to dist/
-    node test/zip.test.mjs && node test/api.test.mjs && node test/threads.test.mjs
+    npm test              # builds, then runs every test (the panel test needs Chrome; set CHROME to its path)
 
 `src/` holds the code: `scan.js` (what the account holds), `selection.js` (what is ticked),
 `export.js` (downloads into the zip), `zip.js` (streaming zip writer with ZIP64), `render.js`
