@@ -487,7 +487,6 @@ export class Exporter {
     };
     let detail = null;
     for (const [file, urls] of items) {
-      this.emit(`Project: ${g.name} · ${file.replace(/\.json$/, '').replace(/-/g, ' ')}`);
       for (const [i, url] of urls.entries()) {
         try {
           const body = await this.client.json(url, { headers });
@@ -497,7 +496,6 @@ export class Exporter {
         } catch (e) { if (skip(file, e, i === urls.length - 1)) break; }
       }
     }
-    this.emit(`Project: ${g.name} · memory`);
     await this.exportChannelMemory(org, g, headers);
     // Who is in the project and the agent that answers in it, when the project's record names them.
     const ch = detail?.channel || g.channel.detail?.channel || {};
@@ -511,7 +509,6 @@ export class Exporter {
       try { agent = await this.client.json(`/v1/code/agents/${encodeURIComponent(agentId)}`, { headers }); } catch (e) { if (isAbort(e)) throw e; }
     }
     if (agent || agentId) await save('agent.json', agent || { agent_id: agentId, note: 'claude.ai did not return the agent itself; this is the id the project names' });
-    this.emit(`Project: ${g.name} · files`);
     // The project's files, listed the way claude.ai's project page lists them (names and sizes only).
     // The list answers one folder at a time, so its folders are listed too (a few levels deep).
     try {
@@ -536,7 +533,6 @@ export class Exporter {
       if (isAbort(e)) throw e;
       if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, 'project-files.json', e);
     }
-    this.emit(`Project: ${g.name} · timeline`);
     // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
     const pages = [];
     try {
@@ -585,7 +581,6 @@ export class Exporter {
     let withReplies = null;
     let any = false;
     for (const [file, urls] of items) {
-      this.emit(`${label} · Duet ${file.replace(/\.json$/, '').replace(/-/g, ' ')}`);
       try {
         const body = await first(urls);
         if (file === 'timeline-with-replies.json') withReplies = body;
@@ -593,7 +588,6 @@ export class Exporter {
         any = true;
       } catch (e) { if (!quiet(e)) this.fail(org, label, `duet/${file}`, e); }
     }
-    this.emit(`${label} · Duet files`);
     // Duet's file list (its own address, not the project page's files:list), a few folders deep.
     try {
       const entries = [];
@@ -622,10 +616,7 @@ export class Exporter {
         if (ev.startsWith('{')) { try { const t = JSON.parse(ev)?.thread_root_id; if (t) roots.add(t); } catch { /* plain text */ } }
       }
     }
-    const threadIds = [...roots].filter((x) => /^cmsg_/.test(x));
-    let threadsDone = 0;
-    await pool(threadIds, 3, async (root) => {
-      this.emit(`${label} · Duet threads ${++threadsDone} of ${threadIds.length}`);
+    await pool([...roots].filter((x) => /^cmsg_/.test(x)), 3, async (root) => {
       try {
         const body = await this.client.json(`${B}/threads/${encodeURIComponent(root)}?limit=200`, { headers });
         await save(`threads/${root}.json`, body);
@@ -637,7 +628,6 @@ export class Exporter {
       } catch (e) { if (!quiet(e)) this.fail(org, label, `duet/threads/${root}`, e); }
     });
     // Routines bound to the project's own chat session.
-    this.emit(`${label} · Duet routines`);
     const routines = [];
     for (const sid of g.channel.rootSessionIds || []) {
       const cse = `cse_${String(sid).split('_').slice(1).join('_')}`;

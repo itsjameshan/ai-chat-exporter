@@ -31,9 +31,8 @@ function onThisSite(url) {
 const RETRY_STATUS = new Set([408, 425, 429, 500, 502, 503, 504, 520, 522, 524, 529]);
 
 export class Client {
-  constructor({ concurrency = 4, signal, fetchImpl, timeoutMs = 45000 } = {}) {
+  constructor({ concurrency = 4, signal, fetchImpl } = {}) {
     this.concurrency = concurrency;
-    this.timeoutMs = timeoutMs;
     this.signal = signal;
     this.fetchImpl = fetchImpl || ((...a) => fetch(...a));
     this.active = 0;
@@ -62,22 +61,13 @@ export class Client {
       if (this.signal?.aborted) throw this.signal.reason ?? new DOMException('Aborted', 'AbortError');
       await this._acquire();
       let res;
-      // A request that gets no answer at all is given up after a while, so one stuck address cannot
-      // hold the whole export. It is not retried: it is reported as failed and the export goes on.
-      const ctl = new AbortController();
-      // Cancel still stops a download that is already streaming, after the time limit is cleared.
-      const signal = this.signal ? AbortSignal.any([this.signal, ctl.signal]) : ctl.signal;
-      let timedOut = false;
-      const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, this.timeoutMs);
       try {
         this.requests++;
-        res = await this.fetchImpl(url, { credentials: 'include', ...init, signal });
+        res = await this.fetchImpl(url, { credentials: 'include', ...init, signal: this.signal });
       } catch (err) {
-        if (timedOut) throw new ApiError(0, url, `no answer after ${Math.round(this.timeoutMs / 1000)} s`);
         if (err?.name === 'AbortError') throw err;
         lastErr = err;
       } finally {
-        clearTimeout(timer);
         this._release();
       }
       if (res) {
@@ -104,10 +94,7 @@ export class Client {
 
   async json(url, init) {
     const res = await this.fetch(url, init);
-    // An answer whose body never finishes is given up too (the request has already been answered).
-    let timer;
-    const late = new Promise((_, reject) => { timer = setTimeout(() => reject(new ApiError(0, url, `the answer did not finish within ${Math.round(this.timeoutMs / 1000)} s`)), this.timeoutMs); });
-    try { return await Promise.race([res.json(), late]); } finally { clearTimeout(timer); }
+    return res.json();
   }
 
   // POST used only for read endpoints that take a JSON body.
