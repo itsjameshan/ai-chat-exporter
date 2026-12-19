@@ -1,5 +1,5 @@
 // Phase 1: find out what the account holds, without downloading any of it yet.
-import { orgBase, codeHeaders, pageAll, ApiError } from './api.js';
+import { orgBase, codeHeaders, duetHeaders, pageAll, ApiError } from './api.js';
 import { pool, sanitize, shortId, errText } from './util.js';
 import { projectIdsIn } from './render.js';
 
@@ -28,7 +28,7 @@ export async function scanAccount(client, onProgress = () => {}) {
     result.orgs.push({
       uuid: o.uuid, name: o.name || 'Organization', dir, capabilities: o.capabilities || [],
       chats: [], projects: [], artifactCount: 0, artifactChats: new Set(), memory: { chars: 0, entries: [] },
-      skills: [], sessions: [], channels: [], namedChannels: new Set(), shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
+      skills: [], sessions: [], channels: [], namedChannels: new Set(), duet: null, duetChannels: new Set(), shares: [], warnings: [], sizing: { done: 0, total: 0, state: 'idle', bytes: 0, files: 0 },
     });
   }
   await Promise.all(result.orgs.map((org) => scanOrg(client, result.account, org, onProgress)));
@@ -202,6 +202,13 @@ async function scanOrg(client, account, org, onProgress) {
       org.channels = [...byId.values()].map((c) => ({
         id: c.id || c.channel_id, name: c.name || c.title || c.display_name || 'Untitled project', created_at: c.created_at, updated_at: c.updated_at || c.last_activity_at, raw: c,
       }));
+    }),
+    // Claude Duet (claude.ai/duet). Its home answer names the Duet projects (and your home chat with
+    // Claude); those are read with the other projects, and their Duet parts are added when exported.
+    part('Claude Duet', async () => {
+      const body = await client.json('/v1/code/aibo/project?timeline_limit=200&include_replies=true', { headers: duetHeaders(org.uuid) });
+      org.duet = { home: body };
+      for (const id of JSON.stringify(body || {}).match(CHANNEL_IDS) || []) { org.namedChannels.add(id); org.duetChannels.add(id); }
     }),
     part('shared links', async () => {
       const s = await client.json(`${B}/shares`);
