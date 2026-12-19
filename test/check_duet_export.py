@@ -44,8 +44,13 @@ def main(zip_path, log_path=None):
         home = read(homes[0])
         ids = set(CHAN.findall(json.dumps(home.get('channel') or {})))
         rooms_file = f'{org}/duet/rooms.json'
+        templates = {}
         if rooms_file in names:
-            ids |= set(CHAN.findall(json.dumps(read(rooms_file))))
+            rooms = read(rooms_file)
+            for c in (rooms.get('data') or rooms.get('channels') or []) if isinstance(rooms, dict) else rooms:
+                if isinstance(c, dict) and c.get('id'):
+                    templates[c['id']] = c.get('template') or ''
+            ids |= set(templates)
         else:
             ok('Duet rooms list (duet/rooms.json)', False, 'made by newer versions; rooms checked from project folders only')
         folders = {}
@@ -64,7 +69,11 @@ def main(zip_path, log_path=None):
             if not folder:
                 continue
             base = f'{org}/projects-with-threads/{folder}/duet/'
-            missing = [f for f in ['duet-project.json', 'tasks.json', 'files.json', 'timeline-with-replies.json'] if base + f not in names]
+            # Tasks and files exist only for Duet's own projects (template aibo or aibo_room); the rooms list
+            # also names ordinary projects, which have the timeline and threads but no Duet tasks.
+            duet_own = templates.get(cid, 'aibo').startswith('aibo')
+            need = ['duet-project.json', 'timeline-with-replies.json'] + (['tasks.json', 'files.json'] if duet_own else [])
+            missing = [f for f in need if base + f not in names]
             ok(f'  {folder}: duet parts', not missing, ', '.join(missing) if missing else '')
             if base + 'timeline-with-replies.json' in names:
                 tl = read(base + 'timeline-with-replies.json')
