@@ -458,7 +458,7 @@ export class Exporter {
   // serves them. Each answer is saved as it comes; one that is not available is skipped.
   async exportChannel(org, g) {
     this.emit(`Project: ${g.name}`);
-    const headers = codeHeaders(org.uuid);
+    const headers = org.duetChannels?.has(g.channel.id) ? duetHeaders(org.uuid) : codeHeaders(org.uuid);
     const id = encodeURIComponent(g.channel.id);
     await this.zip.add(`${g.dir}/project.json`, json(g.channel.raw), { date: toDate(g.channel.updated_at) });
     const B = `/v1/code/channels/${id}`;
