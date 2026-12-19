@@ -66,7 +66,7 @@ for (const n of ['duet-project.json', 'tasks.json', 'files.json', 'timeline-with
 assert.match(files.get(`${base}/duet/threads/cmsg_t1.md`), /Booked the train/);
 assert.match(files.get(`${base}/duet/threads/cmsg_t1.md`), /Plan the trip/);
 assert.equal(JSON.parse(files.get(`${base}/duet/files.json`)).entries.length, 2, 'Duet files are listed folder by folder');
-for (const n of ['duet-home.json', 'other-sessions.json', 'other-work-settings.json']) assert.ok(names.includes(`Personal/duet/${n}`), n);
+for (const n of ['duet-home.json', 'rooms.json', 'other-sessions.json', 'other-work-settings.json']) assert.ok(names.includes(`Personal/duet/${n}`), n);
 assert.ok(manifest.not_available.some((x) => x.item === 'Claude Duet: browser-windows.json'), 'a Duet list claude.ai declined is recorded');
 assert.ok(seen.filter((r) => r.url.startsWith('/v1/code/aibo/')).every((r) => r.app === 'com.anthropic.aibo.web'), 'Duet requests name the Duet app');
 assert.ok(names.some((n) => n.includes('Trip room')), 'the Duet room is exported');

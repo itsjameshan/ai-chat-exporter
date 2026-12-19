@@ -647,6 +647,7 @@ export class Exporter {
     const headers = duetHeaders(org.uuid);
     const quiet = (e) => { if (isAbort(e)) throw e; return e instanceof ApiError && e.status >= 400 && e.status < 500; };
     if (org.duet?.home) await this.zip.add(`${root}/duet/duet-home.json`, json(org.duet.home));
+    if (org.duet?.rooms) await this.zip.add(`${root}/duet/rooms.json`, json(org.duet.rooms));
     for (const [file, url] of [['other-sessions.json', '/v1/code/aibo/other-sessions:list'], ['other-work-settings.json', '/v1/code/aibo/other-work-settings:get'], ['browser-windows.json', '/v1/code/aibo/browser-windows:list']]) {
       try {
         const body = await this.client.json(url, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body: '{}' });
@@ -895,7 +896,7 @@ Start with index.md: it links to every exported chat.
         threads/<date> <title> [id]/
           thread.md               your messages and Claude's replies, as you saw them
           transcript.md           the full working log; events.jsonl holds every raw event
-      duet/                       Claude Duet's home answer, other sessions, work settings and browser windows
+      duet/                       Claude Duet's home answer, its rooms list, other sessions, work settings and browser windows
       shared-links/               the links you shared and a snapshot of each shared chat
       settings/                   styles, connectors, plugins, preferences, Claude Code scheduled tasks,
                                   routines and their runs, and cloud environments (these can hold
