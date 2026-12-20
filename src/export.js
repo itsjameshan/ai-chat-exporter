@@ -7,6 +7,13 @@ import { listChatFiles } from './scan.js';
 
 const BIG = 8 * 1024 * 1024; // files above this are streamed into the zip instead of buffered
 const isAbort = (e) => e?.name === 'AbortError';
+// "2026-12-18T15:38:06.634344Z" -> 1797608286634344n (microseconds since 1970), 0n if unreadable.
+const toMicros = (iso) => {
+  const m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/.exec(String(iso || ''));
+  if (!m) return 0n;
+  const ms = Date.parse(`${m[1]}${m[3] || 'Z'}`);
+  return Number.isFinite(ms) ? BigInt(ms) * 1000n + BigInt((m[2] || '').padEnd(6, '0').slice(0, 6)) : 0n;
+};
 const skippable = (e) => e instanceof ApiError && (e.status === 403 || e.status === 404 || e.status === 405);
 
 export class Exporter {
@@ -547,13 +554,58 @@ export class Exporter {
         this.emit();
       }
     } catch (e) { if (!pages.length) skip('timeline.json', e); else this.fail(org, `Project: ${g.name}`, `timeline (stopped after ${pages.length} pages)`, e); }
+    // Messages said or heard on a voice call are saved to the project chat but left out of the plain
+    // timeline. claude.ai reads them with a cursor of the form voice_calls:<micros>.<uuid>, which pages
+    // forward from that point, so start just before the oldest message and follow it while new rows come.
+    const voice = pages.length ? await this.voiceCallPages(B, headers, pages, g.channel.created_at) : [];
+    if (voice.length) await save('timeline-voice-calls.json', voice);
+    const all = [...pages, ...voice];
     if (pages.length) {
       await save('timeline.json', pages.length === 1 ? pages[0] : pages);
-      await this.zip.add(`${g.dir}/project-chat.md`, timelineToMarkdown(g.name, pages));
+      await this.zip.add(`${g.dir}/project-chat.md`, timelineToMarkdown(g.name, all));
       this.index.push({ org: org.name, project: `Project: ${g.name}`, name: 'Project chat (timeline)', updated_at: g.channel.updated_at || '', path: `${g.dir}/project-chat.md` });
     }
-    await this.exportChannelDuet(org, g, pages);
+    await this.exportChannelDuet(org, g, all);
     this.counts.projectsWithThreads++;
+  }
+
+  // The project chat's voice-call messages, which the plain timeline leaves out. A cursor is
+  // "<created_at in microseconds>.<row uuid>"; with the voice_calls: prefix it pages forward from that
+  // point. The row uuids are not in the timeline, so the first cursor starts one microsecond before the
+  // oldest message (or the project's creation) with an all-zero uuid, or with no uuid if that is refused.
+  // Returns only pages that hold rows the plain timeline did not have.
+  async voiceCallPages(B, headers, pages, createdAt) {
+    const known = new Set(pages.flatMap((p) => p?.data || []).map((r) => r?.id).filter(Boolean));
+    const times = [...pages.flatMap((p) => p?.data || []).map((r) => r?.created_at), createdAt].map(toMicros).filter((n) => n > 0n);
+    if (!times.length) return [];
+    const start = times.reduce((a, b) => (b < a ? b : a)) - 1n;
+    const out = [];
+    for (const first of [`voice_calls:${start}.00000000-0000-0000-0000-000000000000`, `voice_calls:${start}`]) {
+      let cursor = first;
+      const seen = new Set();
+      let answered = false;
+      try {
+        for (let page = 0; page < 100 && cursor && !seen.has(cursor); page++) {
+          seen.add(cursor);
+          const body = await this.client.json(`${B}/timeline?limit=200&cursor=${encodeURIComponent(cursor)}`, { headers });
+          answered = true;
+          const rows = body?.data || [];
+          const fresh = rows.filter((r) => r?.id && !known.has(r.id));
+          fresh.forEach((r) => known.add(r.id));
+          if (fresh.length) out.push(body);
+          if (!rows.length || body?.has_more === false) break;
+          const next = body?.next_cursor || body?.cursor?.next || null;
+          cursor = next ? (String(next).startsWith('voice_calls:') ? next : `voice_calls:${next}`) : null;
+          this.emit();
+        }
+      } catch (e) {
+        if (isAbort(e)) throw e;
+        if (answered || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) break;
+        continue; // this form of cursor was refused: try the next
+      }
+      break;
+    }
+    return out;
   }
 
   // What claude.ai/duet shows for a project, from the requests its own pages make: the project as Duet
@@ -888,6 +940,7 @@ Start with index.md: it links to every exported chat.
         moved-chats.json          chats that were moved into the project
         project-chat.md           the project chat as you saw it, from its timeline
         timeline.json             the project chat's messages and thread starts, as claude.ai returns them
+        timeline-voice-calls.json messages said or heard on a voice call, which timeline.json leaves out
         attachments.json, pull-requests.json
         duet/                     the project as Claude Duet shows it: duet-project.json, tasks.json
                                   (tasks and decisions), files.json, timeline-with-replies.json,

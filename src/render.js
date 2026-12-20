@@ -324,9 +324,11 @@ export function timelineToMarkdown(name, pages, { threadTitles = new Map() } = {
       out.push(`_${when(r.created_at)}: ${event.kind.replace(/_/g, ' ')}${title ? `: ${title}` : ''}_`, '');
       continue;
     }
-    const who = r.author_session_id || r.author_agent_id ? 'Claude' : (r.author_name || r.author?.display_name || 'You');
+    const claude = r.author_session_id || r.author_agent_id || r.author === 'agent' || /reply/.test(String(r.writer || ''));
+    const who = claude ? 'Claude' : (r.author_name || r.author?.display_name || 'You');
+    const voice = r.from_voice_call ? '  ·  voice call' : '';
     const replies = Number(r.reply_count) || 0;
-    out.push('---', '', `## ${who}  ·  ${when(r.created_at)}`, '', body, '');
+    out.push('---', '', `## ${who}  ·  ${when(r.created_at)}${voice}`, '', body, '');
     if (replies) out.push(`_${replies} ${replies === 1 ? 'reply' : 'replies'} in a thread_`, '');
   }
   if (!list.length) out.push('_The timeline was empty._');

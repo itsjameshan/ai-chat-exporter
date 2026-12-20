@@ -64,7 +64,14 @@ async function fakeFetch(input, init = {}) {
   if ((m = p.match(/^\/v1\/code\/sessions\/([^/]+)\/events$/))) return ok({ data: EVENTS[m[1]] || [] });
   if (p.startsWith('/v1/sessions/')) return ok({ session_status: 'idle' });
   if (p === `/v1/code/channels/${CHAN}`) return ok({ id: CHAN, name: 'My & project', instructions: 'be brief', ambient_session_id: 'session_coord0000000000000' });
-  if (p === `/v1/code/channels/${CHAN}/timeline`) return ok({ data: [{ id: 'cmsg_1', text: 'hi' }, { id: 'cmsg_2', bound_session_id: 'session_unlisted00000000000' }] });
+  if (p === `/v1/code/channels/${CHAN}/timeline`) {
+    // Voice-call messages come only from a voice_calls: cursor, which pages forward from its point.
+    const c = q.get('cursor') || '';
+    if (c === 'voice_calls:1797608399999999.00000000-0000-0000-0000-000000000000') return ok({ data: [{ id: 'cmsg_1', body: 'hi', created_at: '2026-12-18T15:40:00Z' }, { id: 'cmsg_v1', author: 'user', writer: 'owner_forward', from_voice_call: true, body: 'We get it done.', created_at: '2026-12-18T15:54:16Z' }], next_cursor: '1797609256000000.aaaa', has_more: true });
+    if (c === 'voice_calls:1797609256000000.aaaa') return ok({ data: [{ id: 'cmsg_v2', author: 'agent', writer: 'owner_hub_reply', from_voice_call: true, body: 'Mostly, yes.', created_at: '2026-12-18T15:54:17Z' }], has_more: false });
+    if (c) return new Response('bad cursor', { status: 400 });
+    return ok({ data: [{ id: 'cmsg_1', body: 'hi', created_at: '2026-12-18T15:40:00Z' }, { id: 'cmsg_2', bound_session_id: 'session_unlisted00000000000' }] });
+  }
   if (p === '/v1/code/sessions/session_unlisted00000000000') return ok({ response_shape: { id: 'cse_unlisted00000000000', title: 'Thread the list left out', created_at: '2026-12-01T11:00:00Z', created_for_hearth_channel_id: CHAN } });
   if (p === '/v1/code/sessions/session_coord0000000000000') return ok({ id: 'cse_coord0000000000000', title: 'Ambient' });
   if (p === `/v1/code/memory/channel/${CHAN}/memories`) return ok({ data: [{ id: 'mem_1', path: '/MEMORY.md' }] });
@@ -120,6 +127,11 @@ assert.ok(names.includes('Personal/library/artifacts.json'));
 assert.ok(names.includes('Personal/settings/claude-code-environments.json'));
 assert.ok(names.some((n) => /^Personal\/library\/items\/PR audit \[art1\]\.json$/.test(n)), 'each library item has its record');
 assert.equal(manifest.counts.threads, 4);
+const chatMd = files.get(`${base}/project-chat.md`);
+assert.match(chatMd, /## You  ·  2026-12-18 15:54 UTC  ·  voice call\n\nWe get it done\./, 'voice-call messages are in the project chat');
+assert.match(chatMd, /## Claude  ·  [^\n]*voice call\n\nMostly, yes\./, 'a voice-call reply is shown as Claude');
+assert.equal((chatMd.match(/\nhi\n/g) || []).length, 1, 'a message in both lists is shown once');
+assert.ok(names.includes(`${base}/timeline-voice-calls.json`));
 for (const n of ['memberships.json', 'moved-chats.json']) assert.ok(names.includes(`${base}/${n}`), n);
 const homeBase = `Personal/projects-with-threads/Claude [${HOME.slice(5, 13)}]`;
 assert.ok(names.includes(`${homeBase}/agent.json`), 'the home chat\'s agent');
