@@ -294,7 +294,18 @@ async function findChannelSessions(client, org) {
     const headers = org.duetChannels?.has(ch.id) ? duetHeaders(org.uuid) : plain;
     const read = async (url) => { try { return await client.json(url, { headers }); } catch (e) { if (isAbort(e)) throw e; return null; } };
     const detail = ch.detail || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}?include_ended_chat=true`) || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}`);
-    const timeline = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200`);
+    // Every page of the timeline: a thread named only on a later page is still a thread of the project.
+    const timeline = { pages: [] };
+    let cursor = null;
+    const seenCursors = new Set();
+    for (let page = 0; page < 50; page++) {
+      const body = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      if (!body) break;
+      timeline.pages.push(body);
+      cursor = body.next_cursor || body.cursor?.next || null;
+      if (!cursor || seenCursors.has(cursor)) break;
+      seenCursors.add(cursor);
+    }
     ch.detail = detail;
     const rootIds = new Set((JSON.stringify(detail || ch.raw).match(SESSION_IDS) || []).map(toSessionId));
     const allIds = new Set([...rootIds, ...(JSON.stringify(timeline || {}).match(SESSION_IDS) || []).map(toSessionId)]);

@@ -1,5 +1,5 @@
 // Phase 3: download what was ticked and write it into the zip.
-import { CHAT_QUERY, orgBase, codeHeaders, siteHeaderNames, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
+import { CHAT_QUERY, orgBase, codeHeaders, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
 import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, timelineToMarkdown, branchCount } from './render.js';
@@ -7,17 +7,13 @@ import { listChatFiles } from './scan.js';
 
 const BIG = 8 * 1024 * 1024; // files above this are streamed into the zip instead of buffered
 const isAbort = (e) => e?.name === 'AbortError';
-// "2026-12-18T15:38:06.634344Z" -> 1797608286634344n (microseconds since 1970), 0n if unreadable.
-const toMicros = (iso) => {
-  const m = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:?\d\d)?$/.exec(String(iso || ''));
-  if (!m) return 0n;
-  const ms = Date.parse(`${m[1]}${m[3] || 'Z'}`);
-  return Number.isFinite(ms) ? BigInt(ms) * 1000n + BigInt((m[2] || '').padEnd(6, '0').slice(0, 6)) : 0n;
-};
+const SESSION_IDS = /\b(?:session|cse)_[A-Za-z0-9]{16,}\b/g;
+const toSessionId = (id) => `session_${String(id).split('_').slice(1).join('_')}`;
 const skippable = (e) => e instanceof ApiError && (e.status === 403 || e.status === 404 || e.status === 405);
 
 export class Exporter {
   constructor({ client, scan, selection, zip, onProgress = () => {}, version = '' }) {
+    this.extraSessions = new Set();
     Object.assign(this, { client, scan, selection, zip, onProgress, version });
     this.failed = [];
     this.skipped = []; // optional parts claude.ai declined (4xx), kept so a later fix can see why
@@ -509,7 +505,8 @@ export class Exporter {
     const raw = g.channel.raw || {};
     // The project's record can hold an empty member list while the project list holds the full one.
     const members = [ch.members, raw.members, raw.memberships].find((x) => Array.isArray(x) && x.length);
-    if (members) await save('memberships.json', { members, membership: ch.membership || raw.membership || null, guests: ch.guests || raw.guests || [], groups: ch.groups || raw.groups || [] });
+    // The home chat and Duet rooms come with an empty member list but your own membership (role, joined).
+    if (members || ch.membership || raw.membership) await save('memberships.json', { members: members || [], membership: ch.membership || raw.membership || null, guests: ch.guests || raw.guests || [], groups: ch.groups || raw.groups || [] });
     const agentId = ch.agent_id || raw.agent_id || ch.agent?.agent_id || raw.agent?.agent_id;
     let agent = [ch.agent, raw.agent].find((x) => x && typeof x === 'object') || g.channel.agentRecord || null;
     if (agentId && !agent) {
@@ -541,7 +538,7 @@ export class Exporter {
       if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, 'project-files.json', e);
     }
     // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
-    // Asked exactly as the project page asks it (seen in its requests on Dec 20); that page shows voice-call messages.
+    // Asked as the project page asks it. Voice-call messages come back only with the page's client headers (see codeHeaders).
     const pages = [];
     try {
       const seen = new Set();
@@ -555,83 +552,28 @@ export class Exporter {
         this.emit();
       }
     } catch (e) { if (!pages.length) skip('timeline.json', e); else this.fail(org, `Project: ${g.name}`, `timeline (stopped after ${pages.length} pages)`, e); }
-    // Messages said or heard on a voice call are saved to the project chat but left out of the plain
-    // timeline; claude.ai reads them with a voice_calls: cursor (see voiceCallPages).
-    let voice = [];
-    if (pages.length) {
-      const got = await this.voiceCallPages(B, headers, pages, g.channel.created_at, (e, n) => this.fail(org, `Project: ${g.name}`, `timeline voice calls${n ? ` (stopped after ${n} pages)` : ''}`, e));
-      voice = got.pages;
-      await save('timeline-voice-calls.json', { site_headers_sent: siteHeaderNames(), ...got });
-    }
-    const all = [...pages, ...voice];
+    const all = pages;
     if (pages.length) {
       await save('timeline.json', pages.length === 1 ? pages[0] : pages);
       await this.zip.add(`${g.dir}/project-chat.md`, timelineToMarkdown(g.name, all));
       this.index.push({ org: org.name, project: `Project: ${g.name}`, name: 'Project chat (timeline)', updated_at: g.channel.updated_at || '', path: `${g.dir}/project-chat.md` });
     }
-    await this.exportChannelDuet(org, g, all);
-    this.counts.projectsWithThreads++;
-  }
-
-  // The project chat's voice-call messages, which the plain timeline leaves out. A cursor is
-  // "<created_at in microseconds>.<row uuid>" (a page's next_cursor is its last row's cursor), and
-  // claude.ai reads voice-call rows with voice_calls:<cursor>. The row uuids are not in the rows, so real
-  // cursors come from short timeline pages: limit=n-1 on the oldest page gives the second-oldest row's,
-  // limit=1 gives the newest row's. Made-up cursors (zero uuid, no uuid) are tried after them.
-  // Every try is recorded in `tries`, so an export shows what claude.ai answered. Returns
-  // { pages: pages holding rows the plain timeline lacked, tries }.
-  async voiceCallPages(B, headers, pages, createdAt, onFail) {
-    const rowsOf = (p) => p?.data || [];
-    const known = new Set(pages.flatMap(rowsOf).map((r) => r?.id).filter(Boolean));
-    const tries = [];
-    const out = [];
-    const isRefusal = (e) => e instanceof ApiError && e.status >= 400 && e.status < 500;
-    const note = (e) => (e instanceof ApiError ? `HTTP ${e.status}` : errText(e)).slice(0, 300);
-    // Real cursors.
-    const real = [];
-    const last = pages[pages.length - 1];
-    const before = pages.length > 1 ? (pages[pages.length - 2]?.next_cursor || pages[pages.length - 2]?.cursor?.next) : null;
-    const n = rowsOf(last).length;
-    const probe = async (limit, cursor) => {
-      const url = `${B}/timeline?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
-      try { const body = await this.client.json(url, { headers }); return body?.next_cursor || body?.cursor?.next || null; }
-      catch (e) { if (isAbort(e)) throw e; tries.push({ probe: url, error: note(e) }); return null; }
-    };
-    if (n > 1) { const c = await probe(n - 1, before); if (c) real.push(c); }
-    const newest = await probe(1, null);
-    // Made-up cursors, from the oldest time known.
-    const times = [...pages.flatMap(rowsOf).map((r) => r?.created_at), createdAt].map(toMicros).filter((t) => t > 0n);
-    const made = times.length ? (() => { const t = times.reduce((x, y) => (y < x ? y : x)) - 1n; return [`${t}.00000000-0000-0000-0000-000000000000`, `${t}`]; })() : [];
-    const starts = [...new Set([...real, ...made, ...(newest ? [newest] : [])])];
-    for (const start of starts) {
-      let cursor = `voice_calls:${start}`;
-      const seen = new Set();
-      const t = { start: cursor, pages: 0, rows: 0, fresh: 0 };
-      tries.push(t);
-      try {
-        for (let page = 0; page < 100 && cursor && !seen.has(cursor); page++) {
-          seen.add(cursor);
-          const body = await this.client.json(`${B}/timeline?limit=200&cursor=${encodeURIComponent(cursor)}`, { headers });
-          const rows = rowsOf(body);
-          const fresh = rows.filter((r) => r?.id && !known.has(r.id));
-          fresh.forEach((r) => known.add(r.id));
-          t.pages++; t.rows += rows.length; t.fresh += fresh.length;
-          if (fresh.length) out.push(body);
-          if (!rows.length || body?.has_more === false) break;
-          const next = body?.next_cursor || body?.cursor?.next || null;
-          cursor = next ? (String(next).startsWith('voice_calls:') ? next : `voice_calls:${next}`) : null;
-          this.emit();
-        }
-      } catch (e) {
-        if (isAbort(e)) throw e;
-        t.error = note(e);
-        // A refused first request just means this form of cursor is wrong; anything else is a real failure.
-        if (t.pages || !isRefusal(e)) { onFail?.(e, t.pages); break; }
-        continue;
-      }
-      if (t.pages && t.fresh) break; // found them; later starts would only repeat
+    const named = await this.exportChannelDuet(org, g, all);
+    // Sessions that only a thread's own messages name (a Duet thread's replies, for example) are not in
+    // any session list; read each one's record and export it as a thread of this project.
+    const listed = new Set(org.sessions.map((x) => x.sessionId));
+    for (const sid of named) {
+      if (listed.has(sid) || this.extraSessions.has(sid)) continue;
+      this.extraSessions.add(sid);
+      let r = null;
+      try { const got = await this.client.json(`/v1/code/sessions/${sid}`, { headers }); r = got?.response_shape || got?.session || got || null; }
+      catch (e) { if (isAbort(e)) throw e; if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, `session ${sid}`, e); continue; }
+      const home = r?.created_for_hearth_channel_id;
+      if (home && home !== g.channel.id) continue; // another project's session, mentioned in passing
+      const id = r?.id && String(r.id).startsWith('cse_') ? r.id : `cse_${sid.slice('session_'.length)}`;
+      await this.exportSession(org, org.dir, { id, sessionId: sid, title: r?.title || 'Untitled session', created_at: r?.created_at, updated_at: r?.updated_at || r?.last_event_at, kind: 'project', raw: r || {} }, g);
     }
-    return { pages: out, tries };
+    this.counts.projectsWithThreads++;
   }
 
   // What claude.ai/duet shows for a project, from the requests its own pages make: the project as Duet
@@ -685,6 +627,8 @@ export class Exporter {
       any = true;
     } catch (e) { if (!quiet(e)) this.fail(org, label, 'duet/files.json', e); }
     // Each thread's own messages, as the thread opens in Duet (and in the project page).
+    const named = new Set();
+    for (const page of [...[pages].flat(), withReplies]) for (const m of JSON.stringify(page || {}).match(SESSION_IDS) || []) named.add(toSessionId(m));
     const roots = new Set();
     for (const page of [...[pages].flat(), withReplies]) {
       for (const r of page?.data || []) {
@@ -697,6 +641,7 @@ export class Exporter {
     await pool([...roots].filter((x) => /^cmsg_/.test(x)), 3, async (root) => {
       try {
         const body = await this.client.json(`${B}/threads/${encodeURIComponent(root)}?limit=200`, { headers });
+        for (const m of JSON.stringify(body).match(SESSION_IDS) || []) named.add(toSessionId(m));
         await save(`threads/${root}.json`, body);
         const rows = body?.data || body?.messages || [];
         const head = [pages].flat().flatMap((p) => p?.data || []).find((r) => r?.id === root);
@@ -717,6 +662,7 @@ export class Exporter {
     }
     if (routines.length) { await save('routines.json', routines); any = true; }
     if (any) this.counts.duetProjects = (this.counts.duetProjects || 0) + 1;
+    return named;
   }
 
   // Claude Duet's own account-wide parts: its home answer and the lists its pages ask for.
@@ -817,10 +763,13 @@ export class Exporter {
       // Where you are signed in, as Settings > Account lists it.
       ['signed-in-sessions.json', ['/api/auth/sessions/list-active?page=1&per_page=100&application_slug=claude-ai']],
       ['trusted-devices.json', ['/api/auth/trusted_devices']],
+      // Every Claude Code agent of the account (claude.ai's own export lists one, "Channel Root", that no project names). Unconfirmed address: skipped if refused.
+      ['claude-code-agents.json', ['/v1/code/agents?limit=100'], codeHeaders(org.uuid)],
     ];
+    const got = {};
     for (const [file, urls, h] of extras) {
       for (const [i, url] of urls.entries()) {
-        try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url, h ? { headers: h } : undefined))); break; } catch (e) {
+        try { got[file] = await this.client.json(url, h ? { headers: h } : undefined); await this.zip.add(`${root}/settings/${file}`, json(got[file])); break; } catch (e) {
           if (isAbort(e)) throw e;
           if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, 'Settings', file, e); break; }
           if (i === urls.length - 1) this.skipped.push({ organization: org.name, item: file, error: errText(e) });
@@ -829,10 +778,23 @@ export class Exporter {
     }
     await this.exportRoutines(org, root);
     // Each run of a routine or scheduled task is a session; list them in one place, with where they are.
-    const runs = (org.sessions || []).filter((x) => x.kind === 'scheduled').map((x) => ({
+    // A run started inside a project (a morning brief in the home chat) is a project thread, but still a run.
+    const runs = (org.sessions || []).filter((x) => x.kind === 'scheduled' || x.raw?.trigger_id || x.raw?.trigger?.id).map((x) => ({
       session_id: x.sessionId, title: x.title, status: x.status, created_at: x.created_at, updated_at: x.updated_at,
       trigger_id: x.raw?.trigger_id || x.raw?.trigger?.id || null,
     }));
+    // A routine bound to a session (a one-off wake-up of a project's chat) runs in that session; its
+    // record carries the last run.
+    const have = new Set(runs.map((r) => `${r.trigger_id}|${String(r.session_id).split('_').slice(1).join('_')}`));
+    for (const t of listIn(got['claude-code-scheduled-tasks.json'], ['data', 'triggers'])) {
+      const run = t?.last_run;
+      const sid = run?.session_id || t?.persistent_session_id;
+      if (!run || !sid) continue;
+      const key = `${t.id}|${String(sid).split('_').slice(1).join('_')}`;
+      if (have.has(key)) continue;
+      have.add(key);
+      runs.push({ session_id: sid, title: t.name || '', status: run.status || run.state || null, created_at: run.fired_at || null, updated_at: run.finished_at || null, trigger_id: t.id, from: 'routine last_run' });
+    }
     if (runs.length) await this.zip.add(`${root}/settings/routine-runs.json`, json(runs));
     await this.exportLibrary(org, root);
   }
@@ -966,7 +928,6 @@ Start with index.md: it links to every exported chat.
         moved-chats.json          chats that were moved into the project
         project-chat.md           the project chat as you saw it, from its timeline
         timeline.json             the project chat's messages and thread starts, as claude.ai returns them
-        timeline-voice-calls.json messages said or heard on a voice call, which timeline.json leaves out
         attachments.json, pull-requests.json
         duet/                     the project as Claude Duet shows it: duet-project.json, tasks.json
                                   (tasks and decisions), files.json, timeline-with-replies.json,

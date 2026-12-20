@@ -98,8 +98,11 @@ def rows(app, ext):
 
     routines = get('claude_code_cloud/routines.json')
     rtext = ext.under('/settings/routines.json') + ext.under('/settings/claude-code-scheduled-tasks.json')
-    out.append(('Routines with their schedules', [r['name'] for r in routines],
-                [r['name'] for r in routines if r['routine_id'] in rtext and r['schedule']['cron'] in rtext]))
+    # Newer app exports leave a routine's name out and give one-off routines a run_once_at, not a cron.
+    rname = lambda r: r.get('name') or r['routine_id']
+    rsched = lambda r: (r.get('schedule') or {}).get('cron')
+    out.append(('Routines with their schedules', [rname(r) for r in routines],
+                [rname(r) for r in routines if r['routine_id'] in rtext and (not rsched(r) or rsched(r) in rtext)]))
 
     runs = get('claude_code_cloud/routine_runs.json')
     run_text = ext.under('/settings/routine-runs.json')

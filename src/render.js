@@ -326,7 +326,7 @@ export function timelineToMarkdown(name, pages, { threadTitles = new Map() } = {
     }
     const claude = r.author_session_id || r.author_agent_id || r.author === 'agent' || /reply/.test(String(r.writer || ''));
     const who = claude ? 'Claude' : (r.author_name || r.author?.display_name || 'You');
-    const voice = r.from_voice_call ? '  ·  voice call' : '';
+    const voice = r.from_voice_call || r.voice_call_line_id ? '  ·  voice call' : '';
     const replies = Number(r.reply_count) || 0;
     out.push('---', '', `## ${who}  ·  ${when(r.created_at)}${voice}`, '', body, '');
     if (replies) out.push(`_${replies} ${replies === 1 ? 'reply' : 'replies'} in a thread_`, '');
