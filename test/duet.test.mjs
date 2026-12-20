@@ -34,7 +34,8 @@ async function fakeFetch(input, init = {}) {
     if (q.get('cursor')) return ok({ data: [] });
     return ok({ data: [{ id: 'cmsg_t1', body: 'Plan the trip', reply_count: 2, created_at: '2026-12-19T01:00:00Z' }], next_cursor: 'p2' });
   }
-  if (p === `/v1/code/channels/${DUET}/threads/cmsg_t1`) return ok({ data: [
+  if (p === `/v1/code/channels/${DUET}/threads/cmsg_t1` && q.get('cursor') === 'tp2') return ok({ data: [{ id: 'cmsg_r4', body: 'Paid for the tickets', created_at: '2026-12-19T03:00:00Z' }] });
+  if (p === `/v1/code/channels/${DUET}/threads/cmsg_t1`) return ok({ next_cursor: 'tp2', data: [
     { id: 'cmsg_r1', body: 'Booked the train', author_session_id: 'session_x', created_at: '2026-12-19T02:00:00Z' },
     // Sessions that only a thread's replies name: one of this project, one of another project.
     { id: 'cmsg_r2', body: 'Done', author_session_id: 'session_threadonly0000000001', created_at: '2026-12-19T02:01:00Z' },
@@ -78,6 +79,7 @@ assert.ok(base, 'the Duet project has a duet folder');
 for (const n of ['duet-project.json', 'tasks.json', 'files.json', 'timeline-with-replies.json', 'threads/cmsg_t1.json', 'threads/cmsg_t1.md', 'routines.json']) assert.ok(names.includes(`${base}/duet/${n}`), n);
 assert.match(files.get(`${base}/duet/threads/cmsg_t1.md`), /Booked the train/);
 assert.match(files.get(`${base}/duet/threads/cmsg_t1.md`), /Plan the trip/);
+assert.match(files.get(`${base}/duet/threads/cmsg_t1.md`), /Paid for the tickets/, 'a long thread\'s second page is kept');
 assert.equal(JSON.parse(files.get(`${base}/duet/files.json`)).entries.length, 2, 'Duet files are listed folder by folder');
 for (const n of ['duet-home.json', 'rooms.json', 'other-sessions.json', 'other-work-settings.json']) assert.ok(names.includes(`Personal/duet/${n}`), n);
 assert.ok(manifest.not_available.some((x) => x.item === 'Claude Duet: browser-windows.json'), 'a Duet list claude.ai declined is recorded');

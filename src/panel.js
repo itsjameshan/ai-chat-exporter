@@ -564,7 +564,11 @@ export function createPanel({ version = 'dev' } = {}) {
     try {
       const client = new Client({ signal: ac.signal });
       const zip = new ZipWriter(target.sink);
-      setSiteHeaders(await readSiteHeaders());
+      // claude.ai sends its client headers (needed for voice-call messages) with its own periodic requests;
+      // give it up to 10 seconds to send one if none has been seen since the panel opened.
+      let site = await readSiteHeaders();
+      for (let i = 0; i < 10 && !site['anthropic-client-capabilities'] && !ac.signal.aborted; i++) { await new Promise((r) => setTimeout(r, 1000)); site = await readSiteHeaders(); }
+      setSiteHeaders(site);
       const manifest = await new Exporter({ client, scan, selection: sel, zip, version, onProgress }).run();
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       latest = { ...latest, current: 'Finishing the zip' };

@@ -9,6 +9,7 @@ It exits with 1 when a row is missing, so it works as a test on real data.
 """
 import glob
 import json
+import re
 import os
 import sys
 import zipfile
@@ -70,6 +71,21 @@ def rows(app, ext):
     out.append(('Project chat messages, every project (the home "Claude" chat too)',
                 [names.get(c, c) for c in msg_channels],
                 [names.get(c, c) for c in msg_channels if ext.file('projects-with-threads', c, 'timeline.json')]))
+
+    # Each message with words in it (voice-call messages included), found by its id anywhere under the
+    # project's folder. Empty notices that claude.ai never lists (no text, not in the timeline, no
+    # replies) are counted on their own line, since no address the extension knows returns them.
+    # Only the message lists count (timeline and thread pages), not a mention in some log.
+    rows_text = '\n'.join(t for n, t in ext.files.items() if '/projects-with-threads/' in n
+                           and n.endswith('.json') and ('/timeline' in n or '/duet/threads/' in n))
+    listed = set(re.findall(r'"id":\s*"(cmsg_[A-Za-z0-9]+)"', rows_text))
+    pt = listed
+    has_words = lambda m: (m.get('text') or '').strip() or ((m.get('notice') or {}).get('text') or '').strip()
+    worded = [m for m in messages if has_words(m)]
+    out.append(('Project chat messages with words, by id', [m['message_id'] for m in worded],
+                [m['message_id'] for m in worded if m['message_id'] in pt]))
+    empty = [m for m in messages if not has_words(m)]
+    out.append(('Empty notices (no words), by id', [m['message_id'] for m in empty], [m['message_id'] for m in empty if m['message_id'] in pt]))
 
     memory = get('claude_code_cloud/channel_memory_files.json')
     by_name = {v: k for k, v in names.items()}

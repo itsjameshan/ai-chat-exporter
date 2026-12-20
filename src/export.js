@@ -1,5 +1,5 @@
 // Phase 3: download what was ticked and write it into the zip.
-import { CHAT_QUERY, orgBase, codeHeaders, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
+import { CHAT_QUERY, orgBase, codeHeaders, siteHeaderNames, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
 import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, timelineToMarkdown, branchCount } from './render.js';
@@ -141,6 +141,7 @@ export class Exporter {
       zip_entries: this.zip.count + 1,
       failed: this.failed,
       not_available: this.skipped,
+      site_headers_sent: siteHeaderNames(),
     };
   }
 
@@ -540,18 +541,30 @@ export class Exporter {
     // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
     // Asked as the project page asks it. Voice-call messages come back only with the page's client headers (see codeHeaders).
     const pages = [];
+    const label = `Project: ${g.name}`;
     try {
       const seen = new Set();
       let cursor = null;
-      for (let page = 0; page < 500; page++) {
+      for (let page = 0; ; page++) {
+        if (page >= 500) { this.fail(org, label, `timeline (stopped at the ${page}-page limit; older messages are missing)`, new Error('too many pages')); break; }
         const body = await this.client.json(`${B}/timeline?limit=200&include_channel=true&include_draft=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
         pages.push(body);
         cursor = body?.next_cursor || body?.cursor?.next || null;
-        if (!cursor || seen.has(cursor)) break;
+        if (!cursor) break;
+        if (seen.has(cursor)) { this.fail(org, label, `timeline (claude.ai repeated a page cursor after ${pages.length} pages; older messages may be missing)`, new Error('repeated cursor')); break; }
         seen.add(cursor);
         this.emit();
       }
-    } catch (e) { if (!pages.length) skip('timeline.json', e); else this.fail(org, `Project: ${g.name}`, `timeline (stopped after ${pages.length} pages)`, e); }
+    } catch (e) {
+      if (!pages.length) { if (!skip('timeline.json', e)) this.skipped.push({ organization: org.name, item: `Project chat: ${g.name}`, error: errText(e) }); }
+      else this.fail(org, label, `timeline (stopped after ${pages.length} pages; older messages are missing)`, e);
+    }
+    // Voice-call messages come back only with claude.ai's own client headers, which the panel copies from
+    // the page's requests. Without them the project chat is silently short, so say so in the manifest.
+    if (pages.length && !siteHeaderNames().includes('anthropic-client-capabilities') && !this.warnedNoSiteHeaders) {
+      this.warnedNoSiteHeaders = true;
+      this.skipped.push({ organization: org.name, item: 'Voice-call messages in project chats', error: "claude.ai's page had not sent its client headers when the export started, so voice-call messages may be missing. Keep the panel open about 30 seconds on claude.ai, then export again." });
+    }
     const all = pages;
     if (pages.length) {
       await save('timeline.json', pages.length === 1 ? pages[0] : pages);
@@ -640,7 +653,20 @@ export class Exporter {
     }
     await pool([...roots].filter((x) => /^cmsg_/.test(x)), 3, async (root) => {
       try {
-        const body = await this.client.json(`${B}/threads/${encodeURIComponent(root)}?limit=200`, { headers });
+        // A long thread comes in pages; a page that fails after the first is reported, not dropped silently.
+        const tpages = [];
+        let tcursor = null;
+        const tseen = new Set();
+        try {
+          for (let page = 0; page < 100; page++) {
+            const b = await this.client.json(`${B}/threads/${encodeURIComponent(root)}?limit=200${tcursor ? `&cursor=${encodeURIComponent(tcursor)}` : ''}`, { headers });
+            tpages.push(b);
+            tcursor = b?.next_cursor || b?.cursor?.next || null;
+            if (!tcursor || tseen.has(tcursor)) break;
+            tseen.add(tcursor);
+          }
+        } catch (e) { if (!tpages.length) throw e; if (isAbort(e)) throw e; this.fail(org, label, `duet/threads/${root} (stopped after ${tpages.length} pages)`, e); }
+        const body = tpages.length === 1 ? tpages[0] : { ...tpages[0], data: tpages.flatMap((b) => b?.data || b?.messages || []), pages: tpages.length };
         for (const m of JSON.stringify(body).match(SESSION_IDS) || []) named.add(toSessionId(m));
         await save(`threads/${root}.json`, body);
         const rows = body?.data || body?.messages || [];
