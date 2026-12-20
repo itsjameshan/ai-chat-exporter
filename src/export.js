@@ -555,10 +555,13 @@ export class Exporter {
       }
     } catch (e) { if (!pages.length) skip('timeline.json', e); else this.fail(org, `Project: ${g.name}`, `timeline (stopped after ${pages.length} pages)`, e); }
     // Messages said or heard on a voice call are saved to the project chat but left out of the plain
-    // timeline. claude.ai reads them with a cursor of the form voice_calls:<micros>.<uuid>, which pages
-    // forward from that point, so start just before the oldest message and follow it while new rows come.
-    const voice = pages.length ? await this.voiceCallPages(B, headers, pages, g.channel.created_at) : [];
-    if (voice.length) await save('timeline-voice-calls.json', voice);
+    // timeline; claude.ai reads them with a voice_calls: cursor (see voiceCallPages).
+    let voice = [];
+    if (pages.length) {
+      const got = await this.voiceCallPages(B, headers, pages, g.channel.created_at, (e, n) => this.fail(org, `Project: ${g.name}`, `timeline voice calls${n ? ` (stopped after ${n} pages)` : ''}`, e));
+      voice = got.pages;
+      await save('timeline-voice-calls.json', got);
+    }
     const all = [...pages, ...voice];
     if (pages.length) {
       await save('timeline.json', pages.length === 1 ? pages[0] : pages);
@@ -570,28 +573,48 @@ export class Exporter {
   }
 
   // The project chat's voice-call messages, which the plain timeline leaves out. A cursor is
-  // "<created_at in microseconds>.<row uuid>"; with the voice_calls: prefix it pages forward from that
-  // point. The row uuids are not in the timeline, so the first cursor starts one microsecond before the
-  // oldest message (or the project's creation) with an all-zero uuid, or with no uuid if that is refused.
-  // Returns only pages that hold rows the plain timeline did not have.
-  async voiceCallPages(B, headers, pages, createdAt) {
-    const known = new Set(pages.flatMap((p) => p?.data || []).map((r) => r?.id).filter(Boolean));
-    const times = [...pages.flatMap((p) => p?.data || []).map((r) => r?.created_at), createdAt].map(toMicros).filter((n) => n > 0n);
-    if (!times.length) return [];
-    const start = times.reduce((a, b) => (b < a ? b : a)) - 1n;
+  // "<created_at in microseconds>.<row uuid>" (a page's next_cursor is its last row's cursor), and
+  // claude.ai reads voice-call rows with voice_calls:<cursor>. The row uuids are not in the rows, so real
+  // cursors come from short timeline pages: limit=n-1 on the oldest page gives the second-oldest row's,
+  // limit=1 gives the newest row's. Made-up cursors (zero uuid, no uuid) are tried after them.
+  // Every try is recorded in `tries`, so an export shows what claude.ai answered. Returns
+  // { pages: pages holding rows the plain timeline lacked, tries }.
+  async voiceCallPages(B, headers, pages, createdAt, onFail) {
+    const rowsOf = (p) => p?.data || [];
+    const known = new Set(pages.flatMap(rowsOf).map((r) => r?.id).filter(Boolean));
+    const tries = [];
     const out = [];
-    for (const first of [`voice_calls:${start}.00000000-0000-0000-0000-000000000000`, `voice_calls:${start}`]) {
-      let cursor = first;
+    const isRefusal = (e) => e instanceof ApiError && e.status >= 400 && e.status < 500;
+    const note = (e) => (e instanceof ApiError ? `HTTP ${e.status}` : errText(e)).slice(0, 300);
+    // Real cursors.
+    const real = [];
+    const last = pages[pages.length - 1];
+    const before = pages.length > 1 ? (pages[pages.length - 2]?.next_cursor || pages[pages.length - 2]?.cursor?.next) : null;
+    const n = rowsOf(last).length;
+    const probe = async (limit, cursor) => {
+      const url = `${B}/timeline?limit=${limit}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`;
+      try { const body = await this.client.json(url, { headers }); return body?.next_cursor || body?.cursor?.next || null; }
+      catch (e) { if (isAbort(e)) throw e; tries.push({ probe: url, error: note(e) }); return null; }
+    };
+    if (n > 1) { const c = await probe(n - 1, before); if (c) real.push(c); }
+    const newest = await probe(1, null);
+    // Made-up cursors, from the oldest time known.
+    const times = [...pages.flatMap(rowsOf).map((r) => r?.created_at), createdAt].map(toMicros).filter((t) => t > 0n);
+    const made = times.length ? (() => { const t = times.reduce((x, y) => (y < x ? y : x)) - 1n; return [`${t}.00000000-0000-0000-0000-000000000000`, `${t}`]; })() : [];
+    const starts = [...new Set([...real, ...made, ...(newest ? [newest] : [])])];
+    for (const start of starts) {
+      let cursor = `voice_calls:${start}`;
       const seen = new Set();
-      let answered = false;
+      const t = { start: cursor, pages: 0, rows: 0, fresh: 0 };
+      tries.push(t);
       try {
         for (let page = 0; page < 100 && cursor && !seen.has(cursor); page++) {
           seen.add(cursor);
           const body = await this.client.json(`${B}/timeline?limit=200&cursor=${encodeURIComponent(cursor)}`, { headers });
-          answered = true;
-          const rows = body?.data || [];
+          const rows = rowsOf(body);
           const fresh = rows.filter((r) => r?.id && !known.has(r.id));
           fresh.forEach((r) => known.add(r.id));
+          t.pages++; t.rows += rows.length; t.fresh += fresh.length;
           if (fresh.length) out.push(body);
           if (!rows.length || body?.has_more === false) break;
           const next = body?.next_cursor || body?.cursor?.next || null;
@@ -600,12 +623,14 @@ export class Exporter {
         }
       } catch (e) {
         if (isAbort(e)) throw e;
-        if (answered || !(e instanceof ApiError && e.status >= 400 && e.status < 500)) break;
-        continue; // this form of cursor was refused: try the next
+        t.error = note(e);
+        // A refused first request just means this form of cursor is wrong; anything else is a real failure.
+        if (t.pages || !isRefusal(e)) { onFail?.(e, t.pages); break; }
+        continue;
       }
-      break;
+      if (t.pages && t.fresh) break; // found them; later starts would only repeat
     }
-    return out;
+    return { pages: out, tries };
   }
 
   // What claude.ai/duet shows for a project, from the requests its own pages make: the project as Duet
