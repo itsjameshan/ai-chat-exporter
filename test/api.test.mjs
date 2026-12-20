@@ -29,3 +29,19 @@ for (const url of refused) {
 assert.deepEqual(sent, allowed, 'a refused address must not reach fetch');
 
 console.log(`api guard: ${allowed.length} allowed, ${refused.length} refused, none of the refused were sent`);
+
+// The page's own anthropic-client-* headers ride along on Claude Code requests; nothing else does.
+{
+  const { setSiteHeaders, codeHeaders, duetHeaders } = await import('../src/api.js');
+  setSiteHeaders({ 'anthropic-client-capabilities': 'a_v1, b_v1', 'anthropic-client-platform': 'web_claude_ai', cookie: 'x', 'anthropic-client-app': 'other' });
+  const h = codeHeaders('org1');
+  assert.equal(h['anthropic-client-capabilities'], 'a_v1, b_v1');
+  assert.equal(h['anthropic-client-platform'], 'web_claude_ai');
+  assert.equal(h.cookie, undefined);
+  assert.equal(h['anthropic-client-app'], undefined);
+  assert.equal(h['anthropic-client-feature'], 'ccr', 'the exporter\'s own headers win');
+  assert.equal(duetHeaders('org1')['anthropic-client-app'], 'com.anthropic.aibo.web');
+  setSiteHeaders({});
+  assert.equal(codeHeaders('org1')['anthropic-client-capabilities'], undefined);
+  console.log('api: site client headers passed through');
+}

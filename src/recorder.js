@@ -14,12 +14,18 @@ export function installRecorder() {
     try { new Headers(headers || {}).forEach((v, k) => { out[k] = SECRET.test(k) ? '(left out)' : v; }); } catch { /* ignore */ }
     return out;
   };
+  // The latest anthropic-client-* headers claude.ai itself sent to /v1/code/. The site gates some rows
+  // on them (voice-call messages in a project chat need the capabilities list), so the export reuses them.
+  const site = {};
+  const SITE = /^anthropic-client-(capabilities|platform|version|sha|build)$/;
+  const remember = (url, headers) => { try { if (!/^\/v1\/code\//.test(new URL(url, location.href).pathname)) return; } catch { return; } for (const [k, v] of Object.entries(headers)) if (SITE.test(k) && v) site[k] = v; };
   const add = (e) => { log.push({ at: new Date().toISOString(), ...e }); if (log.length > 2000) log.shift(); };
   const origFetch = window.fetch;
   window.fetch = function (input, init) {
     const url = typeof input === 'string' ? input : input?.url || String(input);
     const method = (init?.method || input?.method || 'GET').toUpperCase();
     const headers = clean(init?.headers || input?.headers);
+    if (keep(url)) remember(url, headers);
     const p = origFetch.apply(this, arguments);
     if (keep(url)) p.then((r) => add({ via: 'fetch', method, url, status: r.status, headers }), (err) => add({ via: 'fetch', method, url, status: 0, error: String(err?.message || err), headers }));
     return p;
@@ -30,12 +36,13 @@ export function installRecorder() {
   X.setRequestHeader = function (k, v) { if (this.__aice) this.__aice.headers[String(k).toLowerCase()] = SECRET.test(k) ? '(left out)' : v; return setH.apply(this, arguments); };
   X.send = function () {
     const m = this.__aice;
-    if (m && keep(m.url)) this.addEventListener('loadend', () => add({ via: 'xhr', ...m, status: this.status }));
+    if (m && keep(m.url)) { remember(m.url, m.headers); this.addEventListener('loadend', () => add({ via: 'xhr', ...m, status: this.status })); }
     return send.apply(this, arguments);
   };
   window.addEventListener('message', (ev) => {
-    if (ev.source !== window || ev.data?.type !== 'aice-log-request') return;
-    window.postMessage({ type: 'aice-log', entries: log.slice() }, location.origin);
+    if (ev.source !== window) return;
+    if (ev.data?.type === 'aice-log-request') window.postMessage({ type: 'aice-log', entries: log.slice() }, location.origin);
+    if (ev.data?.type === 'aice-site-headers-request') window.postMessage({ type: 'aice-site-headers', headers: { ...site } }, location.origin);
   });
 }
 
@@ -51,5 +58,16 @@ export function readRequestLog(timeoutMs = 1500) {
     window.addEventListener('message', on);
     window.postMessage({ type: 'aice-log-request' }, location.origin);
     setTimeout(() => done([]), timeoutMs);
+  });
+}
+
+// From the panel: the anthropic-client-* headers claude.ai itself last sent ({} if none seen yet).
+export function readSiteHeaders(timeoutMs = 800) {
+  return new Promise((resolve) => {
+    const done = (h) => { window.removeEventListener('message', on); resolve(h || {}); };
+    const on = (ev) => { if (ev.source === window && ev.data?.type === 'aice-site-headers') done(ev.data.headers); };
+    window.addEventListener('message', on);
+    window.postMessage({ type: 'aice-site-headers-request' }, location.origin);
+    setTimeout(() => done({}), timeoutMs);
   });
 }

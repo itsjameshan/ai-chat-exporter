@@ -1,5 +1,5 @@
 // Phase 3: download what was ticked and write it into the zip.
-import { CHAT_QUERY, orgBase, codeHeaders, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
+import { CHAT_QUERY, orgBase, codeHeaders, siteHeaderNames, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
 import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, timelineToMarkdown, branchCount } from './render.js';
@@ -7,10 +7,13 @@ import { listChatFiles } from './scan.js';
 
 const BIG = 8 * 1024 * 1024; // files above this are streamed into the zip instead of buffered
 const isAbort = (e) => e?.name === 'AbortError';
+const SESSION_IDS = /\b(?:session|cse)_[A-Za-z0-9]{16,}\b/g;
+const toSessionId = (id) => `session_${String(id).split('_').slice(1).join('_')}`;
 const skippable = (e) => e instanceof ApiError && (e.status === 403 || e.status === 404 || e.status === 405);
 
 export class Exporter {
   constructor({ client, scan, selection, zip, onProgress = () => {}, version = '' }) {
+    this.extraSessions = new Set();
     Object.assign(this, { client, scan, selection, zip, onProgress, version });
     this.failed = [];
     this.skipped = []; // optional parts claude.ai declined (4xx), kept so a later fix can see why
@@ -125,6 +128,8 @@ export class Exporter {
         const s = selection.orgs[o.uuid];
         return {
           uuid: o.uuid, name: o.name, folder: o.dir,
+          // Problems the scan met before the export started (they can mean data is missing).
+          scan_warnings: [...(o.warnings || [])],
           selected: {
             chats: s.chats.size, chats_available: o.chats.length, chat_files: s.chatFiles, artifacts: s.artifacts,
             project_knowledge: s.projectKnowledge.size, projects_available: o.projects.length,
@@ -138,6 +143,7 @@ export class Exporter {
       zip_entries: this.zip.count + 1,
       failed: this.failed,
       not_available: this.skipped,
+      site_headers_sent: siteHeaderNames(),
     };
   }
 
@@ -156,6 +162,8 @@ export class Exporter {
       out.push('');
     }
     if (this.failed.length) out.push(`## Not exported`, '', `${this.failed.length} item(s) could not be downloaded. See \`manifest.json\` (\`failed\`).`, '');
+    const warned = this.scan.orgs.filter((o) => this.selection.orgs[o.uuid]).flatMap((o) => o.warnings || []);
+    if (warned.length) out.push(`## Scan warnings`, '', `The scan met ${warned.length} problem(s) before the export started, so some data may be missing. See \`manifest.json\` (\`scan_warnings\`).`, '', ...warned.map((w) => `- ${w}`), '');
     return out.join('\n');
   }
 
@@ -502,7 +510,8 @@ export class Exporter {
     const raw = g.channel.raw || {};
     // The project's record can hold an empty member list while the project list holds the full one.
     const members = [ch.members, raw.members, raw.memberships].find((x) => Array.isArray(x) && x.length);
-    if (members) await save('memberships.json', { members, membership: ch.membership || raw.membership || null, guests: ch.guests || raw.guests || [], groups: ch.groups || raw.groups || [] });
+    // The home chat and Duet rooms come with an empty member list but your own membership (role, joined).
+    if (members || ch.membership || raw.membership) await save('memberships.json', { members: members || [], membership: ch.membership || raw.membership || null, guests: ch.guests || raw.guests || [], groups: ch.groups || raw.groups || [] });
     const agentId = ch.agent_id || raw.agent_id || ch.agent?.agent_id || raw.agent?.agent_id;
     let agent = [ch.agent, raw.agent].find((x) => x && typeof x === 'object') || g.channel.agentRecord || null;
     if (agentId && !agent) {
@@ -534,25 +543,53 @@ export class Exporter {
       if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, 'project-files.json', e);
     }
     // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
+    // Asked as the project page asks it. Voice-call messages come back only with the page's client headers (see codeHeaders).
     const pages = [];
+    const label = `Project: ${g.name}`;
     try {
       const seen = new Set();
       let cursor = null;
-      for (let page = 0; page < 500; page++) {
-        const body = await this.client.json(`${B}/timeline?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
+      for (let page = 0; ; page++) {
+        if (page >= 500) { this.fail(org, label, `timeline (stopped at the ${page}-page limit; older messages are missing)`, new Error('too many pages')); break; }
+        const body = await this.client.json(`${B}/timeline?limit=200&include_channel=true&include_draft=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
         pages.push(body);
         cursor = body?.next_cursor || body?.cursor?.next || null;
-        if (!cursor || seen.has(cursor)) break;
+        if (!cursor) break;
+        if (seen.has(cursor)) { this.fail(org, label, `timeline (claude.ai repeated a page cursor after ${pages.length} pages; older messages may be missing)`, new Error('repeated cursor')); break; }
         seen.add(cursor);
         this.emit();
       }
-    } catch (e) { if (!pages.length) skip('timeline.json', e); else this.fail(org, `Project: ${g.name}`, `timeline (stopped after ${pages.length} pages)`, e); }
+    } catch (e) {
+      if (!pages.length) { if (!skip('timeline.json', e)) this.skipped.push({ organization: org.name, item: `Project chat: ${g.name}`, error: errText(e) }); }
+      else this.fail(org, label, `timeline (stopped after ${pages.length} pages; older messages are missing)`, e);
+    }
+    // Voice-call messages come back only with claude.ai's own client headers, which the panel copies from
+    // the page's requests. Without them the project chat is silently short, so say so in the manifest.
+    if (pages.length && !siteHeaderNames().includes('anthropic-client-capabilities') && !this.warnedNoSiteHeaders) {
+      this.warnedNoSiteHeaders = true;
+      this.skipped.push({ organization: org.name, item: 'Voice-call messages in project chats', error: "claude.ai's page had not sent its client headers when the export started, so voice-call messages may be missing. Keep the panel open about 30 seconds on claude.ai, then export again." });
+    }
+    const all = pages;
     if (pages.length) {
       await save('timeline.json', pages.length === 1 ? pages[0] : pages);
-      await this.zip.add(`${g.dir}/project-chat.md`, timelineToMarkdown(g.name, pages));
+      await this.zip.add(`${g.dir}/project-chat.md`, timelineToMarkdown(g.name, all));
       this.index.push({ org: org.name, project: `Project: ${g.name}`, name: 'Project chat (timeline)', updated_at: g.channel.updated_at || '', path: `${g.dir}/project-chat.md` });
     }
-    await this.exportChannelDuet(org, g, pages);
+    const named = await this.exportChannelDuet(org, g, all);
+    // Sessions that only a thread's own messages name (a Duet thread's replies, for example) are not in
+    // any session list; read each one's record and export it as a thread of this project.
+    const listed = new Set(org.sessions.map((x) => x.sessionId));
+    for (const sid of named) {
+      if (listed.has(sid) || this.extraSessions.has(sid)) continue;
+      this.extraSessions.add(sid);
+      let r = null;
+      try { const got = await this.client.json(`/v1/code/sessions/${sid}`, { headers }); r = got?.response_shape || got?.session || got || null; }
+      catch (e) { if (isAbort(e)) throw e; if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, `session ${sid}`, e); continue; }
+      const home = r?.created_for_hearth_channel_id;
+      if (home && home !== g.channel.id) continue; // another project's session, mentioned in passing
+      const id = r?.id && String(r.id).startsWith('cse_') ? r.id : `cse_${sid.slice('session_'.length)}`;
+      await this.exportSession(org, org.dir, { id, sessionId: sid, title: r?.title || 'Untitled session', created_at: r?.created_at, updated_at: r?.updated_at || r?.last_event_at, kind: 'project', raw: r || {} }, g);
+    }
     this.counts.projectsWithThreads++;
   }
 
@@ -571,6 +608,32 @@ export class Exporter {
       for (const url of urls) { try { return await this.client.json(url, { headers, ...init }); } catch (e) { if (!quiet(e)) throw e; last = e; } }
       throw last;
     };
+    // Follows next_cursor when an answer has one. Pages are merged into one answer (data of every page,
+    // plus pages: n) so the file keeps its shape. A page that fails after the first, a repeated cursor
+    // and the page limit are reported; what came before is kept.
+    const paged = async (file, urls) => {
+      let base = null;
+      let firstBody = null;
+      let last = null;
+      for (const url of urls) { try { firstBody = await this.client.json(url, { headers }); base = url; break; } catch (e) { if (!quiet(e)) throw e; last = e; } }
+      if (!base) throw last;
+      const all = [firstBody];
+      const seen = new Set();
+      let cursor = firstBody?.next_cursor || firstBody?.cursor?.next || null;
+      try {
+        while (cursor) {
+          if (all.length >= 100) { this.fail(org, label, `duet/${file} (stopped at the 100-page limit; later items are missing)`, new Error('too many pages')); break; }
+          if (seen.has(cursor)) { this.fail(org, label, `duet/${file} (claude.ai repeated a page cursor after ${all.length} pages; items may be missing)`, new Error('repeated cursor')); break; }
+          seen.add(cursor);
+          const b = await this.client.json(`${base}&cursor=${encodeURIComponent(cursor)}`, { headers });
+          all.push(b);
+          cursor = b?.next_cursor || b?.cursor?.next || null;
+        }
+      } catch (e) { if (isAbort(e)) throw e; this.fail(org, label, `duet/${file} (stopped after ${all.length} pages; later items are missing)`, e); }
+      if (all.length === 1) return firstBody;
+      const key = ['data', 'tasks', 'items', 'messages'].find((k) => Array.isArray(firstBody?.[k])) || 'data';
+      return { ...firstBody, [key]: all.flatMap((b) => (Array.isArray(b?.[key]) ? b[key] : [])), next_cursor: null, pages: all.length };
+    };
     const today = new Date().toISOString().slice(0, 10);
     const items = [
       ['duet-project.json', [`/v1/code/aibo/project?channel_id=${id}&timeline_limit=200&include_replies=true&include_takes_hosted_voice_call=true`, `/v1/code/aibo/project?channel_id=${id}&omit_timeline=true&omit_app_fields=true&include_takes_hosted_voice_call=true`]],
@@ -582,7 +645,7 @@ export class Exporter {
     let any = false;
     for (const [file, urls] of items) {
       try {
-        const body = await first(urls);
+        const body = file === 'duet-project.json' ? await first(urls) : await paged(file, urls);
         if (file === 'timeline-with-replies.json') withReplies = body;
         await save(file, body);
         any = true;
@@ -607,6 +670,8 @@ export class Exporter {
       any = true;
     } catch (e) { if (!quiet(e)) this.fail(org, label, 'duet/files.json', e); }
     // Each thread's own messages, as the thread opens in Duet (and in the project page).
+    const named = new Set();
+    for (const page of [...[pages].flat(), withReplies]) for (const m of JSON.stringify(page || {}).match(SESSION_IDS) || []) named.add(toSessionId(m));
     const roots = new Set();
     for (const page of [...[pages].flat(), withReplies]) {
       for (const r of page?.data || []) {
@@ -618,7 +683,21 @@ export class Exporter {
     }
     await pool([...roots].filter((x) => /^cmsg_/.test(x)), 3, async (root) => {
       try {
-        const body = await this.client.json(`${B}/threads/${encodeURIComponent(root)}?limit=200`, { headers });
+        // A long thread comes in pages; a page that fails after the first is reported, not dropped silently.
+        const tpages = [];
+        let tcursor = null;
+        const tseen = new Set();
+        try {
+          for (let page = 0; page < 100; page++) {
+            const b = await this.client.json(`${B}/threads/${encodeURIComponent(root)}?limit=200${tcursor ? `&cursor=${encodeURIComponent(tcursor)}` : ''}`, { headers });
+            tpages.push(b);
+            tcursor = b?.next_cursor || b?.cursor?.next || null;
+            if (!tcursor || tseen.has(tcursor)) break;
+            tseen.add(tcursor);
+          }
+        } catch (e) { if (!tpages.length) throw e; if (isAbort(e)) throw e; this.fail(org, label, `duet/threads/${root} (stopped after ${tpages.length} pages)`, e); }
+        const body = tpages.length === 1 ? tpages[0] : { ...tpages[0], data: tpages.flatMap((b) => b?.data || b?.messages || []), pages: tpages.length };
+        for (const m of JSON.stringify(body).match(SESSION_IDS) || []) named.add(toSessionId(m));
         await save(`threads/${root}.json`, body);
         const rows = body?.data || body?.messages || [];
         const head = [pages].flat().flatMap((p) => p?.data || []).find((r) => r?.id === root);
@@ -639,6 +718,7 @@ export class Exporter {
     }
     if (routines.length) { await save('routines.json', routines); any = true; }
     if (any) this.counts.duetProjects = (this.counts.duetProjects || 0) + 1;
+    return named;
   }
 
   // Claude Duet's own account-wide parts: its home answer and the lists its pages ask for.
@@ -739,10 +819,13 @@ export class Exporter {
       // Where you are signed in, as Settings > Account lists it.
       ['signed-in-sessions.json', ['/api/auth/sessions/list-active?page=1&per_page=100&application_slug=claude-ai']],
       ['trusted-devices.json', ['/api/auth/trusted_devices']],
+      // Every Claude Code agent of the account (claude.ai's own export lists one, "Channel Root", that no project names). Unconfirmed address: skipped if refused.
+      ['claude-code-agents.json', ['/v1/code/agents?limit=100'], codeHeaders(org.uuid)],
     ];
+    const got = {};
     for (const [file, urls, h] of extras) {
       for (const [i, url] of urls.entries()) {
-        try { await this.zip.add(`${root}/settings/${file}`, json(await this.client.json(url, h ? { headers: h } : undefined))); break; } catch (e) {
+        try { got[file] = await this.client.json(url, h ? { headers: h } : undefined); await this.zip.add(`${root}/settings/${file}`, json(got[file])); break; } catch (e) {
           if (isAbort(e)) throw e;
           if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) { this.fail(org, 'Settings', file, e); break; }
           if (i === urls.length - 1) this.skipped.push({ organization: org.name, item: file, error: errText(e) });
@@ -751,10 +834,23 @@ export class Exporter {
     }
     await this.exportRoutines(org, root);
     // Each run of a routine or scheduled task is a session; list them in one place, with where they are.
-    const runs = (org.sessions || []).filter((x) => x.kind === 'scheduled').map((x) => ({
+    // A run started inside a project (a morning brief in the home chat) is a project thread, but still a run.
+    const runs = (org.sessions || []).filter((x) => x.kind === 'scheduled' || x.raw?.trigger_id || x.raw?.trigger?.id).map((x) => ({
       session_id: x.sessionId, title: x.title, status: x.status, created_at: x.created_at, updated_at: x.updated_at,
       trigger_id: x.raw?.trigger_id || x.raw?.trigger?.id || null,
     }));
+    // A routine bound to a session (a one-off wake-up of a project's chat) runs in that session; its
+    // record carries the last run.
+    const have = new Set(runs.map((r) => `${r.trigger_id}|${String(r.session_id).split('_').slice(1).join('_')}`));
+    for (const t of listIn(got['claude-code-scheduled-tasks.json'], ['data', 'triggers'])) {
+      const run = t?.last_run;
+      const sid = run?.session_id || t?.persistent_session_id;
+      if (!run || !sid) continue;
+      const key = `${t.id}|${String(sid).split('_').slice(1).join('_')}`;
+      if (have.has(key)) continue;
+      have.add(key);
+      runs.push({ session_id: sid, title: t.name || '', status: run.status || run.state || null, created_at: run.fired_at || null, updated_at: run.finished_at || null, trigger_id: t.id, from: 'routine last_run' });
+    }
     if (runs.length) await this.zip.add(`${root}/settings/routine-runs.json`, json(runs));
     await this.exportLibrary(org, root);
   }
@@ -904,5 +1000,6 @@ Start with index.md: it links to every exported chat.
       library/                    your Artifacts and Claude Docs: the lists, folders and each one's record
 
 File names are cleaned so they work on any operating system; when two names collide a number is added.
-If something could not be downloaded it is listed under "failed" in manifest.json.
+If something could not be downloaded it is listed under "failed" in manifest.json. Problems the scan met
+before the export started are under "scan_warnings" for each organization.
 `;

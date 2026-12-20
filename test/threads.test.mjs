@@ -39,6 +39,7 @@ const nf = () => new Response('not found', { status: 404 });
 async function fakeFetch(input, init = {}) {
   const url = new URL(input, location.href);
   const p = url.pathname, q = url.searchParams;
+  const h = new Headers(init?.headers || {});
   seen.push(p + url.search);
   if (p === '/api/account') return ok({ uuid: 'u1', email_address: 'dana@example.com' });
   if (p === '/api/organizations') return ok([{ uuid: ORG, name: 'Personal', capabilities: ['chat'] }]);
@@ -51,7 +52,7 @@ async function fakeFetch(input, init = {}) {
   }
   if (p === '/v1/code/channels') return ok({ data: [{ id: CHAN, name: 'My & project', members: [{ account_uuid: 'u1', role: 'owner' }] }] });
   if (p === '/v1/code/sessions/agent_owned') return ok({ data: [sess('home0000000000000', { title: 'Home chat', origin: 'claude-in-hearth', created_for_hearth_channel_id: HOME })] });
-  if (p === `/v1/code/channels/${HOME}`) return q.get('include_ended_chat') ? ok({ channel: { id: HOME, content: { name: 'Claude' }, channel_session_id: 'session_home0000000000000', agent: { agent_id: 'cagt_1', name: 'Channel Root' } } }) : nf();
+  if (p === `/v1/code/channels/${HOME}`) return q.get('include_ended_chat') ? ok({ channel: { id: HOME, content: { name: 'Claude' }, channel_session_id: 'session_home0000000000000', agent: { agent_id: 'cagt_1', name: 'Channel Root' }, members: [], membership: { role: 'owner', joined_at: '2026-12-18T05:18:01Z' } } }) : nf();
   if (p === '/v1/code/project-conversions' && q.get('channel_id') === CHAN) return ok({ data: [{ conversation_uuid: 'c-moved', name: 'Moved chat' }] });
   if (p === `/api/organizations/${ORG}/chat_conversations_v2`) return ok(q.get('umber_sparrow_rows') && q.get('offset') === '0' ? [{ uuid: 'c-moved', name: 'Moved chat', updated_at: '2026-12-01T00:00:00Z' }] : []);
   if (p === `/api/organizations/${ORG}/projects_v2`) return ok({ data: q.get('is_archived') === 'false' && q.get('offset') === '0' ? [{ uuid: 'p-start', name: 'How to use Claude', is_starter_project: true }] : [] });
@@ -64,12 +65,19 @@ async function fakeFetch(input, init = {}) {
   if ((m = p.match(/^\/v1\/code\/sessions\/([^/]+)\/events$/))) return ok({ data: EVENTS[m[1]] || [] });
   if (p.startsWith('/v1/sessions/')) return ok({ session_status: 'idle' });
   if (p === `/v1/code/channels/${CHAN}`) return ok({ id: CHAN, name: 'My & project', instructions: 'be brief', ambient_session_id: 'session_coord0000000000000' });
-  if (p === `/v1/code/channels/${CHAN}/timeline`) return ok({ data: [{ id: 'cmsg_1', text: 'hi' }, { id: 'cmsg_2', bound_session_id: 'session_unlisted00000000000' }] });
+  if (p === `/v1/code/channels/${CHAN}/timeline`) {
+    // Voice-call messages come back only when the page's own client capabilities are sent.
+    const voice = h.get('anthropic-client-capabilities') ? [
+      { id: 'cmsg_v1', voice_call_line_id: 'vcl_1', writer: 'owner_forward', body: 'We get it done.', created_at: '2026-12-18T15:54:16Z' },
+      { id: 'cmsg_v2', voice_call_line_id: 'vcl_2', writer: 'owner_hub_reply', author_session_id: 'cse_coord0000000000000', body: 'Mostly, yes.', created_at: '2026-12-18T15:54:17Z' },
+    ] : [];
+    return ok({ data: [{ id: 'cmsg_1', body: 'hi', created_at: '2026-12-18T15:40:00Z' }, { id: 'cmsg_2', bound_session_id: 'session_unlisted00000000000', created_at: '2026-12-18T15:30:00Z' }, ...voice] });
+  }
   if (p === '/v1/code/sessions/session_unlisted00000000000') return ok({ response_shape: { id: 'cse_unlisted00000000000', title: 'Thread the list left out', created_at: '2026-12-01T11:00:00Z', created_for_hearth_channel_id: CHAN } });
   if (p === '/v1/code/sessions/session_coord0000000000000') return ok({ id: 'cse_coord0000000000000', title: 'Ambient' });
   if (p === `/v1/code/memory/channel/${CHAN}/memories`) return ok({ data: [{ id: 'mem_1', path: '/MEMORY.md' }] });
   if (p === `/v1/code/memory/channel/${CHAN}/memories/mem_1`) return ok({ id: 'mem_1', path: '/MEMORY.md', content: '# Notes' });
-  if (p === '/v1/code/triggers') return ok({ data: [{ id: 'trig_1', name: 'Nightly report' }] });
+  if (p === '/v1/code/triggers') return ok({ data: [{ id: 'trig_1', name: 'Nightly report' }, { id: 'trig_wake', name: 'limit_wake', persistent_session_id: 'session_coord0000000000000', last_run: { fired_at: '2026-12-18T17:52:53Z', finished_at: '2026-12-18T17:52:54Z' } }] });
   if (p === `/v1/environment_providers/private/organizations/${ORG}/environments`) return ok({ environments: [{ id: 'env_1', name: 'Default' }] });
   if (p === '/api/frame/artifacts') return ok({ artifacts: q.get('cursor') ? [] : [{ uuid: 'art-1', title: 'PR audit', updated_at: '2026-12-01T00:00:00Z' }] });
   if (p === '/api/frame/resident/art-1') return ok({ uuid: 'art-1', title: 'PR audit', versions: [] });
@@ -100,7 +108,11 @@ assert.match(summaryText(summarize(scan, sel)), /3 Claude Code sessions · 4 pro
 
 const files = new Map();
 const zip = { sink: { seekable: false }, size: 0, count: 0, add: async (name, data) => { files.set(name, data); return name; } };
+// The panel passes on the client headers claude.ai's own page sent.
+const { setSiteHeaders } = await import('../src/api.js');
+setSiteHeaders({ 'anthropic-client-capabilities': 'voice_words_wait_v1' });
 const manifest = await new Exporter({ client, scan, selection: sel, zip }).run();
+setSiteHeaders({});
 assert.deepEqual(manifest.failed, []);
 const names = [...files.keys()];
 const base = `Personal/projects-with-threads/My & project [${CHAN.slice(5, 13)}]`;
@@ -120,9 +132,17 @@ assert.ok(names.includes('Personal/library/artifacts.json'));
 assert.ok(names.includes('Personal/settings/claude-code-environments.json'));
 assert.ok(names.some((n) => /^Personal\/library\/items\/PR audit \[art1\]\.json$/.test(n)), 'each library item has its record');
 assert.equal(manifest.counts.threads, 4);
+const chatMd = files.get(`${base}/project-chat.md`);
+assert.match(chatMd, /## You  ·  2026-12-18 15:54 UTC  ·  voice call\n\nWe get it done\./, 'voice-call messages are in the project chat');
+assert.match(chatMd, /## Claude  ·  [^\n]*voice call\n\nMostly, yes\./, 'a voice-call reply is shown as Claude');
+assert.equal((chatMd.match(/\nhi\n/g) || []).length, 1, 'a message in both lists is shown once');
+const runsJson = JSON.parse(files.get('Personal/settings/routine-runs.json') || '[]');
+assert.ok(runsJson.some((r) => r.trigger_id === 'trig_wake' && r.session_id === 'session_coord0000000000000'), 'a session-bound routine\'s last run is listed');
 for (const n of ['memberships.json', 'moved-chats.json']) assert.ok(names.includes(`${base}/${n}`), n);
 const homeBase = `Personal/projects-with-threads/Claude [${HOME.slice(5, 13)}]`;
 assert.ok(names.includes(`${homeBase}/agent.json`), 'the home chat\'s agent');
+assert.equal(JSON.parse(files.get(`${homeBase}/memberships.json`)).membership.role, 'owner', 'the home chat\'s membership, though its member list is empty');
+assert.equal(JSON.parse(files.get(`${homeBase}/memberships.json`)).membership.role, 'owner', 'the home chat\'s membership, though its member list is empty');
 assert.ok(names.includes(`${homeBase}/project-chat/thread.md`), 'the home chat\'s conversation');
 assert.ok(names.includes('Personal/settings/routines.json'));
 assert.ok(names.includes('Personal/settings/routine-runs.json'));

@@ -226,7 +226,7 @@ async function scanOrg(client, account, org, onProgress) {
     }),
   ]);
 
-  try { await findMoreChannels(client, org); } catch (e) { if (isAbort(e)) throw e; }
+  try { await findMoreChannels(client, org); } catch (e) { if (isAbort(e)) throw e; org.warnings.push(`Could not look for projects the project list leaves out: ${errText(e)}`); }
   if (org.channels.length) {
     try { await findChannelSessions(client, org); } catch (e) { if (isAbort(e)) throw e; org.warnings.push(`Could not read every project thread: ${errText(e)}`); }
   }
@@ -256,6 +256,7 @@ export function sessionKind(s) {
 }
 
 const CHANNEL_IDS = /\bchan_[A-Za-z0-9]{16,}\b/g;
+const declined = (e) => e instanceof ApiError && e.status >= 400 && e.status < 500;
 const listIn = (body) => (Array.isArray(body) ? body : body?.data || body?.channels || body?.projects || []);
 
 // The project list leaves out some projects, such as your home chat with Claude. Sessions name the
@@ -271,7 +272,9 @@ async function findMoreChannels(client, org) {
     for (const url of [`/v1/code/channels/${encodeURIComponent(id)}?include_ended_chat=true`, `/v1/code/channels/${encodeURIComponent(id)}`]) {
       try { body = await client.json(url, { headers }); break; } catch (e) {
         if (isAbort(e)) throw e;
-        if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) throw e;
+        // A refusal (4xx) means the project is gone or not yours. Anything else (a server or network
+        // error) may hide a real project, such as your home chat with Claude: say so, and go on.
+        if (!declined(e)) { org.warnings.push(`Could not read project ${id} (named by your sessions), so it is not in this export: ${errText(e)}`); return; }
       }
     }
     const c = body?.channel || body;
@@ -292,9 +295,31 @@ async function findChannelSessions(client, org) {
   const extra = new Map();
   await pool(org.channels, 3, async (ch) => {
     const headers = org.duetChannels?.has(ch.id) ? duetHeaders(org.uuid) : plain;
-    const read = async (url) => { try { return await client.json(url, { headers }); } catch (e) { if (isAbort(e)) throw e; return null; } };
+    // A failed read is kept (not thrown) so one project cannot stop the others; it is reported below.
+    let lastErr = null;
+    const read = async (url) => { try { return await client.json(url, { headers }); } catch (e) { if (isAbort(e)) throw e; lastErr = e; return null; } };
     const detail = ch.detail || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}?include_ended_chat=true`) || await read(`/v1/code/channels/${encodeURIComponent(ch.id)}`);
-    const timeline = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200`);
+    if (!detail && lastErr && !declined(lastErr)) org.warnings.push(`Could not read project "${ch.name}" during the scan, so threads it alone names may be missing: ${errText(lastErr)}`);
+    // Every page of the timeline: a thread named only on a later page is still a thread of the project.
+    const timeline = { pages: [] };
+    let cursor = null;
+    const seenCursors = new Set();
+    const short = (why) => org.warnings.push(`Project "${ch.name}": the scan read only ${timeline.pages.length} page(s) of its timeline (${why}). The export reads the timeline again and reports any pages it cannot get, but threads named only on the missing pages may not be listed for selection.`);
+    for (let page = 0; ; page++) {
+      if (page >= 50) { short('50-page limit'); break; }
+      lastErr = null;
+      const body = await read(`/v1/code/channels/${encodeURIComponent(ch.id)}/timeline?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+      if (!body) {
+        // A first page claude.ai declines (4xx) means the project has no timeline for you: not a gap.
+        if (lastErr && (page > 0 || !declined(lastErr))) short(errText(lastErr));
+        break;
+      }
+      timeline.pages.push(body);
+      cursor = body.next_cursor || body.cursor?.next || null;
+      if (!cursor) break;
+      if (seenCursors.has(cursor)) { short('claude.ai repeated a page cursor'); break; }
+      seenCursors.add(cursor);
+    }
     ch.detail = detail;
     const rootIds = new Set((JSON.stringify(detail || ch.raw).match(SESSION_IDS) || []).map(toSessionId));
     const allIds = new Set([...rootIds, ...(JSON.stringify(timeline || {}).match(SESSION_IDS) || []).map(toSessionId)]);
@@ -315,7 +340,10 @@ async function findChannelSessions(client, org) {
         id, sessionId: sid, title: r.title || 'Untitled session', created_at: r.created_at, updated_at: r.updated_at || r.last_event_at,
         status: r.session_status || r.status, kind: 'project', parent: r.parent_session_id || null, channel: ch.id, channelName: ch.name, raw: r,
       });
-    } catch (e) { if (isAbort(e)) throw e; }
+    } catch (e) {
+      if (isAbort(e)) throw e;
+      if (!declined(e)) org.warnings.push(`Could not read thread ${sid} of project "${ch.name}", so it is not in this export: ${errText(e)}`);
+    }
   });
   org.sessions.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
 }
