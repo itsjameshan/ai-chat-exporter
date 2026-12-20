@@ -1,5 +1,5 @@
 // Phase 3: download what was ticked and write it into the zip.
-import { CHAT_QUERY, orgBase, codeHeaders, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
+import { CHAT_QUERY, orgBase, codeHeaders, siteHeaderNames, duetHeaders, triggerHeaders, ApiError, OutsideSiteError } from './api.js';
 import { pool, sanitize, sanitizePath, shortId, isoDay, toDate, json, errText } from './util.js';
 import { NAME } from './brand.js';
 import { chatToMarkdown, artifactExt, attachmentFileName, hasArtifactCalls, artifactsFromToolCalls, widgetsOf, sessionToMarkdown, threadToMarkdown, timelineToMarkdown, branchCount } from './render.js';
@@ -561,7 +561,7 @@ export class Exporter {
     if (pages.length) {
       const got = await this.voiceCallPages(B, headers, pages, g.channel.created_at, (e, n) => this.fail(org, `Project: ${g.name}`, `timeline voice calls${n ? ` (stopped after ${n} pages)` : ''}`, e));
       voice = got.pages;
-      await save('timeline-voice-calls.json', got);
+      await save('timeline-voice-calls.json', { site_headers_sent: siteHeaderNames(), ...got });
     }
     const all = [...pages, ...voice];
     if (pages.length) {

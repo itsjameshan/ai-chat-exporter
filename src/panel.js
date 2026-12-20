@@ -1,6 +1,6 @@
 // The panel: scan the account, let the user tick what to download, then export it.
-import { readRequestLog } from './recorder.js';
-import { Client } from './api.js';
+import { readRequestLog, readSiteHeaders } from './recorder.js';
+import { Client, setSiteHeaders } from './api.js';
 import { scanAccount, sizeChats } from './scan.js';
 import { defaultSelection, summarize, summaryText } from './selection.js';
 import { Exporter } from './export.js';
@@ -159,6 +159,7 @@ export function createPanel({ version = 'dev' } = {}) {
     let read = 0;
     try {
       const client = new Client({ signal: ac.signal });
+      setSiteHeaders(await readSiteHeaders());
       const result = await scanAccount(client, () => { read++; status.textContent = `Looking at what your account holds. ${read} lists read.`; });
       if (ac.signal.aborted) return;
       scan = result;
@@ -563,6 +564,7 @@ export function createPanel({ version = 'dev' } = {}) {
     try {
       const client = new Client({ signal: ac.signal });
       const zip = new ZipWriter(target.sink);
+      setSiteHeaders(await readSiteHeaders());
       const manifest = await new Exporter({ client, scan, selection: sel, zip, version, onProgress }).run();
       if (ac.signal.aborted) throw new DOMException('Aborted', 'AbortError');
       latest = { ...latest, current: 'Finishing the zip' };

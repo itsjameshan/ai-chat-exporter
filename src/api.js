@@ -109,7 +109,14 @@ export class Client {
 }
 
 // Headers for the Claude Code on the web session endpoints.
+// The anthropic-client-* headers claude.ai's own page sends (its capabilities list and so on), when the
+// panel has seen them. Some rows, such as voice-call messages in a project chat, come back only with them.
+let siteHeaders = {};
+export const siteHeaderNames = () => Object.keys(siteHeaders);
+export const setSiteHeaders = (h) => { siteHeaders = Object.fromEntries(Object.entries(h || {}).filter(([k, v]) => /^anthropic-client-(capabilities|platform|version|sha|build)$/.test(k) && typeof v === 'string' && v)); };
+
 export const codeHeaders = (org) => ({
+  ...siteHeaders,
   'anthropic-version': '2023-06-01',
   'anthropic-beta': 'ccr-byoc-2025-07-29',
   'anthropic-client-feature': 'ccr',
