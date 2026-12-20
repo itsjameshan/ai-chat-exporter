@@ -128,6 +128,8 @@ export class Exporter {
         const s = selection.orgs[o.uuid];
         return {
           uuid: o.uuid, name: o.name, folder: o.dir,
+          // Problems the scan met before the export started (they can mean data is missing).
+          scan_warnings: [...(o.warnings || [])],
           selected: {
             chats: s.chats.size, chats_available: o.chats.length, chat_files: s.chatFiles, artifacts: s.artifacts,
             project_knowledge: s.projectKnowledge.size, projects_available: o.projects.length,
@@ -160,6 +162,8 @@ export class Exporter {
       out.push('');
     }
     if (this.failed.length) out.push(`## Not exported`, '', `${this.failed.length} item(s) could not be downloaded. See \`manifest.json\` (\`failed\`).`, '');
+    const warned = this.scan.orgs.filter((o) => this.selection.orgs[o.uuid]).flatMap((o) => o.warnings || []);
+    if (warned.length) out.push(`## Scan warnings`, '', `The scan met ${warned.length} problem(s) before the export started, so some data may be missing. See \`manifest.json\` (\`scan_warnings\`).`, '', ...warned.map((w) => `- ${w}`), '');
     return out.join('\n');
   }
 
@@ -604,6 +608,32 @@ export class Exporter {
       for (const url of urls) { try { return await this.client.json(url, { headers, ...init }); } catch (e) { if (!quiet(e)) throw e; last = e; } }
       throw last;
     };
+    // Follows next_cursor when an answer has one. Pages are merged into one answer (data of every page,
+    // plus pages: n) so the file keeps its shape. A page that fails after the first, a repeated cursor
+    // and the page limit are reported; what came before is kept.
+    const paged = async (file, urls) => {
+      let base = null;
+      let firstBody = null;
+      let last = null;
+      for (const url of urls) { try { firstBody = await this.client.json(url, { headers }); base = url; break; } catch (e) { if (!quiet(e)) throw e; last = e; } }
+      if (!base) throw last;
+      const all = [firstBody];
+      const seen = new Set();
+      let cursor = firstBody?.next_cursor || firstBody?.cursor?.next || null;
+      try {
+        while (cursor) {
+          if (all.length >= 100) { this.fail(org, label, `duet/${file} (stopped at the 100-page limit; later items are missing)`, new Error('too many pages')); break; }
+          if (seen.has(cursor)) { this.fail(org, label, `duet/${file} (claude.ai repeated a page cursor after ${all.length} pages; items may be missing)`, new Error('repeated cursor')); break; }
+          seen.add(cursor);
+          const b = await this.client.json(`${base}&cursor=${encodeURIComponent(cursor)}`, { headers });
+          all.push(b);
+          cursor = b?.next_cursor || b?.cursor?.next || null;
+        }
+      } catch (e) { if (isAbort(e)) throw e; this.fail(org, label, `duet/${file} (stopped after ${all.length} pages; later items are missing)`, e); }
+      if (all.length === 1) return firstBody;
+      const key = ['data', 'tasks', 'items', 'messages'].find((k) => Array.isArray(firstBody?.[k])) || 'data';
+      return { ...firstBody, [key]: all.flatMap((b) => (Array.isArray(b?.[key]) ? b[key] : [])), next_cursor: null, pages: all.length };
+    };
     const today = new Date().toISOString().slice(0, 10);
     const items = [
       ['duet-project.json', [`/v1/code/aibo/project?channel_id=${id}&timeline_limit=200&include_replies=true&include_takes_hosted_voice_call=true`, `/v1/code/aibo/project?channel_id=${id}&omit_timeline=true&omit_app_fields=true&include_takes_hosted_voice_call=true`]],
@@ -615,7 +645,7 @@ export class Exporter {
     let any = false;
     for (const [file, urls] of items) {
       try {
-        const body = await first(urls);
+        const body = file === 'duet-project.json' ? await first(urls) : await paged(file, urls);
         if (file === 'timeline-with-replies.json') withReplies = body;
         await save(file, body);
         any = true;
@@ -970,5 +1000,6 @@ Start with index.md: it links to every exported chat.
       library/                    your Artifacts and Claude Docs: the lists, folders and each one's record
 
 File names are cleaned so they work on any operating system; when two names collide a number is added.
-If something could not be downloaded it is listed under "failed" in manifest.json.
+If something could not be downloaded it is listed under "failed" in manifest.json. Problems the scan met
+before the export started are under "scan_warnings" for each organization.
 `;
