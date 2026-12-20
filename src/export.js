@@ -541,12 +541,13 @@ export class Exporter {
       if (!(e instanceof ApiError && e.status >= 400 && e.status < 500)) this.fail(org, `Project: ${g.name}`, 'project-files.json', e);
     }
     // The timeline holds the project chat's messages and the start of each thread, as claude.ai shows them.
+    // Asked exactly as the project page asks it (seen in its requests on Dec 20); that page shows voice-call messages.
     const pages = [];
     try {
       const seen = new Set();
       let cursor = null;
       for (let page = 0; page < 500; page++) {
-        const body = await this.client.json(`${B}/timeline?limit=200${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
+        const body = await this.client.json(`${B}/timeline?limit=200&include_channel=true&include_draft=true${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`, { headers });
         pages.push(body);
         cursor = body?.next_cursor || body?.cursor?.next || null;
         if (!cursor || seen.has(cursor)) break;
